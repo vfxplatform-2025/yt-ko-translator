@@ -170,27 +170,56 @@ function Proc($id) {
 function Our-Wrapper($st) { $p = Proc $st.wrapperPid; if ($p -and (Has $p.CommandLine $RunHost)) { return $p } return $null }
 function Our-Server($st) { $p = Proc $st.serverPid; if ($p -and $p.ParentProcessId -eq [int]$st.wrapperPid -and (Has $p.CommandLine $ServerJs)) { return $p } return $null }
 
-# 이 작업이 띄운 호스트만 끔. 수동 start.bat 호스트·다른 프로세스는 건드리지 않음
+# 프로세스와 그 자식들(codex app-server·codex exec·음성 인식 워커 등)을 함께 끝냄
+function Kill-Tree($id) { & "$env:WINDIR\System32\taskkill.exe" /T /F /PID $id 2>&1 | Out-Null }
+function Task-Running { $t = Get-Task; return ($t -and $t.State -eq 'Running') }
+
+# 이 작업이 띄운 호스트만 끔 (실행기 run-host.js·그 서버·서버의 자식). 수동 start.bat 호스트·다른 프로세스는 건드리지 않음.
+# 다 끝난 것을 확인한 뒤 돌아옴 (restart 가 이전 프로세스와 겹치지 않게)
 function Stop-OurHost {
   $st = Read-State
-  $t = Get-Task
-  $w = $null
-  if ($st) { $w = Our-Wrapper $st }
-  if ($w) {
+  if ($st -and (Our-Wrapper $st)) {
     New-Item -ItemType File -Force $StopFlag | Out-Null # 실행기가 보고 재시작하지 않고 0 으로 끝냄
     $s = Our-Server $st
-    if ($s) { Say "작업 호스트 중지 (pid $($s.ProcessId))"; Stop-Process -Id $s.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($s) { Say "작업 호스트 중지 (pid $($s.ProcessId))"; Kill-Tree $s.ProcessId }
     for ($i = 0; $i -lt 40 -and (Our-Wrapper $st); $i++) { Start-Sleep -Milliseconds 250 }
   }
-  if ($t -and $t.State -eq 'Running') { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
+  if (Task-Running) { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
   if ($st) {
     # 작업 중지 뒤에도 남은 이 작업의 프로세스 (실행기가 강제 종료돼 서버만 남은 경우 등)
-    $w = Our-Wrapper $st; if ($w) { Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue }
+    $w = Our-Wrapper $st; if ($w) { Kill-Tree $w.ProcessId }
     $p = Proc $st.serverPid
-    if ($p -and (Has $p.CommandLine $ServerJs) -and -not (Proc $st.wrapperPid)) { Say "남은 작업 호스트 중지 (pid $($p.ProcessId))"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($p -and (Has $p.CommandLine $ServerJs) -and -not (Our-Wrapper $st)) { Say "남은 작업 호스트 중지 (pid $($p.ProcessId))"; Kill-Tree $p.ProcessId }
   }
-  Start-Sleep -Milliseconds 300
+  for ($i = 0; $i -lt 60; $i++) {
+    $left = (Task-Running) -or ($st -and ((Our-Wrapper $st) -or ((Proc $st.serverPid) -and (Has (Proc $st.serverPid).CommandLine $ServerJs))))
+    if (-not $left) { break }
+    Start-Sleep -Milliseconds 250
+  }
   Remove-Item $StopFlag -Force -ErrorAction SilentlyContinue
+}
+
+# 창 없는 실행에 쓰는 Windows Script Host(wscript + JScript)가 이 PC에서 동작하는지 (VBScript 는 쓰지 않음)
+function Test-Wsh($node) {
+  foreach ($k in 'HKCU:\Software\Microsoft\Windows Script Host\Settings', 'HKLM:\Software\Microsoft\Windows Script Host\Settings') {
+    $v = (Get-ItemProperty $k -Name Enabled -ErrorAction SilentlyContinue).Enabled
+    if ($null -ne $v -and "$v" -eq '0') { return "Windows Script Host 가 꺼져 있습니다 ($k Enabled=0)" }
+  }
+  if (-not (Test-Path $Wscript)) { return "wscript.exe 가 없습니다 ($Wscript)" }
+  try {
+    $p = Start-Process $Wscript -ArgumentList '//B', '//Nologo', "`"$Wsf`"", "`"$node`"", '-e', '"process.exit(42)"' -PassThru -WindowStyle Hidden
+  } catch { return "wscript.exe 를 실행할 수 없습니다: $($_.Exception.Message)" }
+  if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch {}; return 'wscript 시험 실행이 15초 안에 끝나지 않았습니다' }
+  if ($p.ExitCode -ne 42) { return "wscript 시험 실행 결과가 다릅니다 (종료 코드 $($p.ExitCode))" }
+  return $null
+}
+function Need-Wsh($node) {
+  $e = Test-Wsh $node
+  if (-not $e) { return }
+  Say "자동 실행을 등록하지 않았습니다: 창 없이 실행하는 데 필요한 Windows Script Host 를 쓸 수 없습니다."
+  Say "  $e"
+  Say '  이 창에서 직접 실행: start.bat --foreground'
+  exit 3
 }
 
 function Wait-Host($node, $sec) {
@@ -205,6 +234,18 @@ function Wait-Host($node, $sec) {
   return $p
 }
 
+# 작업 마지막 실행 결과(run-host.js 종료 코드) 설명. 10·12 는 다른 프로그램·옛 호스트 문제(재시작해도 같음), 13 은 설정 오류
+function Explain-Result($c) {
+  switch ([int64]$c) {
+    0 { return '정상 종료 (중지 요청 또는 이미 떠 있는 호스트 사용)' }
+    10 { return '포트 충돌: 다른 프로그램이 포트를 써서 시작하지 않음 (그 프로그램을 끄고 restart-service.bat)' }
+    12 { return '옛 버전 호스트가 포트를 쓰는 중 (그 창을 닫고 restart-service.bat)' }
+    13 { return '서버를 실행하지 못함 (설정 오류: node·폴더 확인 후 start.bat --reinstall)' }
+    267009 { return '실행 중' }
+    267011 { return '아직 실행된 적 없음' }
+    default { return '서버가 반복해서 비정상 종료 (로그에서 원인 확인 후 restart-service.bat)' }
+  }
+}
 function Show-Result($node, $p) {
   $st = Read-State
   $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -214,7 +255,10 @@ function Show-Result($node, $p) {
       else { Say "지금은 작업 밖에서 띄운 호스트(pid $($p.pid), start.bat --foreground 등)를 쓰는 중입니다. 그 호스트는 건드리지 않습니다." }
       return 0
     }
-    'down' { Say "호스트가 떠 있지 않습니다. 작업 마지막 결과: $($info.LastTaskResult). 로그: $LogFile" }
+    'down' {
+      Say "호스트가 떠 있지 않습니다. 작업 마지막 결과: $($info.LastTaskResult) - $(Explain-Result $info.LastTaskResult)"
+      Say "  로그: $LogFile"
+    }
     'incompatible' { Say "포트 $Port 에 호환되지 않는 옛 호스트가 떠 있습니다. 그 창을 닫고 start.bat 을 다시 실행하세요." }
     default { Say "포트 충돌: 다른 프로그램이 포트 $Port 을 쓰고 있습니다 ($($p.state) $($p.detail)). 그 프로그램은 건드리지 않았습니다." }
   }
@@ -267,6 +311,7 @@ switch ($Action) {
     if ($owner -eq 'other-user' -or $owner -eq 'other-install') { Refuse $t $owner; exit 1 }
     if ($owner -eq 'none') {
       $node = Find-Node
+      Need-Wsh $node
       Register $node
       First-Message
       exit (Start-OrReport $node)
@@ -295,6 +340,7 @@ switch ($Action) {
     $owner = Owner-Of $t
     if ($owner -eq 'other-user') { Refuse $t $owner; exit 1 }
     $node = Find-Node
+    Need-Wsh $node
     if ($owner -eq 'ours') { Stop-OurHost }
     elseif ($owner -eq 'other-install') { Say "다른 설치의 등록을 이 폴더로 바꿉니다: $(($t.Actions | Select-Object -First 1).Arguments)" }
     Register $node
@@ -347,7 +393,7 @@ switch ($Action) {
     else {
       $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
       Say "작업: $TaskPath$TaskName  상태=$($t.State)  마지막 실행=$($info.LastRunTime)  마지막 결과=$($info.LastTaskResult)  ($owner)"
-      Say '  마지막 결과: 0=정상, 10=포트 충돌, 12=옛 호스트, 13=실행 실패, 그 밖=서버 종료 코드, 267009=실행 중'
+      Say "  = $(Explain-Result $info.LastTaskResult)"
     }
     $node = Find-Node
     exit (Show-Result $node (Probe $node))
