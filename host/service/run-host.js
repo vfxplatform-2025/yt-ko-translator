@@ -78,10 +78,19 @@ function serverEnv() {
   return env;
 }
 
+// 이 실행기의 시작 시각 (service.ps1 이 PID 재사용과 구분하려고 프로세스 생성 시각과 비교)
+const WRAPPER_STARTED = new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
 function writeState(s) {
-  try { fs.writeFileSync(STATE_FILE, JSON.stringify({ wrapperPid: process.pid, node: process.execPath, serverJs: SERVER_JS, port: PORT, ...s }, null, 2)); } catch (_) {}
+  try { fs.writeFileSync(STATE_FILE, JSON.stringify({ wrapperPid: process.pid, wrapperStartedAt: WRAPPER_STARTED, node: process.execPath, serverJs: SERVER_JS, port: PORT, ...s }, null, 2)); } catch (_) {}
 }
-const stopRequested = () => fs.existsSync(STOP_FLAG);
+// 중지 요청: service.ps1 이 {"wrapperPid":<이 실행기>,"at":<ms>} 를 씀. 이 실행기를 가리키고 2분 안에 만든 것만 따름
+// (중지 스크립트가 중간에 끊겨 남은 파일이 나중의 진짜 비정상 종료를 '중지'로 잘못 보게 하지 않도록)
+const STOP_MAX_AGE_MS = 120000;
+function stopRequested() {
+  let f;
+  try { f = JSON.parse(fs.readFileSync(STOP_FLAG, 'utf8')); } catch (_) { return false; }
+  return !!f && f.wrapperPid === process.pid && Math.abs(Date.now() - Number(f.at)) < STOP_MAX_AGE_MS;
+}
 const clearStop = () => { try { fs.unlinkSync(STOP_FLAG); } catch (_) {} };
 
 function runServer(log) {

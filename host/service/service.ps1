@@ -6,19 +6,21 @@
     service.ps1 reinstall  작업을 지금 폴더·node 로 다시 등록 (폴더를 옮겼거나 node 가 바뀌었을 때)
     service.ps1 restart    이 작업이 띄운 호스트만 다시 시작 (git pull 후)
     service.ps1 uninstall  이 작업이 띄운 호스트를 끄고 작업 제거
+    service.ps1 stop       이 작업이 띄운 호스트만 끔 (작업 등록은 그대로)
     service.ps1 status     작업 상태 + /health + 로그 위치
     service.ps1 xml        등록할 작업 정의(XML)만 출력 (등록하지 않음)
 
   작업: \yt-ko-translator\host-<사용자 이름>
     트리거 = 현재 사용자 로그온, 실행 = 같은 사용자(Interactive, 제한된 권한), 배터리에서도 시작·유지,
-    실행 시간 제한 없음, 중복 실행 안 함(IgnoreNew), 시작 실패 시 1분 간격 3회 재시도, 작업 목록에 보임.
+    실행 시간 제한 없음, 중복 실행 안 함(IgnoreNew), 작업 목록에 보임.
+    재시작은 run-host.js 한 곳에서만 함 (작업의 '실패 시 다시 시작'은 쓰지 않음: 횟수가 겹치지 않게)
     실행 = wscript.exe //B //Nologo run-hidden.wsf "<node 절대경로>" "<host\service\run-host.js>" (창 없음)
     서버가 비정상 종료하면 run-host.js 가 1분 뒤 다시 띄우고(10분 안에 3번), 그래도 안 되면 실패 코드로 끝남.
   수동 실행(start.bat --foreground)과 함께 쓸 수 있습니다. 이 스크립트는 이 작업이 띄운 호스트만 끕니다.
   시험용 환경 변수: YTKO_TASK_PATH, YTKO_TASK_NAME, YTKO_PORT (평소에는 비워 둠)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('start', 'reinstall', 'restart', 'uninstall', 'status', 'xml')][string]$Action = 'start',
+  [Parameter(Position = 0)][ValidateSet('start', 'reinstall', 'restart', 'uninstall', 'stop', 'status', 'xml')][string]$Action = 'start',
   [string]$Node
 )
 $ErrorActionPreference = 'Stop'
@@ -31,8 +33,6 @@ $ServerJs = Join-Path $HostDir 'server.js'
 $RunHost = Join-Path $ServiceDir 'run-host.js'
 $Wsf = Join-Path $ServiceDir 'run-hidden.wsf'
 $HostCheck = Join-Path $ServiceDir 'hostcheck.js'
-$StateFile = Join-Path $ServiceDir 'state.json'
-$StopFlag = Join-Path $ServiceDir 'stop.flag'
 $LogFile = Join-Path $HostDir 'host.log'
 $Wscript = Join-Path $env:WINDIR 'System32\wscript.exe'
 $TaskPath = if ($env:YTKO_TASK_PATH) { $env:YTKO_TASK_PATH } else { '\yt-ko-translator\' }
@@ -108,10 +108,6 @@ function Build-Xml($node) {
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>3</Count>
-    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -158,45 +154,66 @@ function Probe($node) {
   $env:YTKO_PORT = "$Port"
   try { return (& $node $HostCheck | ConvertFrom-Json) } catch { return [pscustomobject]@{ state = 'unknown'; detail = $_.Exception.Message } }
 }
-function Read-State {
-  if (-not (Test-Path $StateFile)) { return $null }
-  try { return (Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+# 설치 하나의 경로 묶음 (이 폴더, 또는 --reinstall 로 옮겨 오는 다른 설치)
+function Ctx($serviceDir) {
+  $h = Split-Path $serviceDir -Parent
+  return [pscustomobject]@{ RunHost = (Join-Path $serviceDir 'run-host.js'); ServerJs = (Join-Path $h 'server.js'); StateFile = (Join-Path $serviceDir 'state.json'); StopFlag = (Join-Path $serviceDir 'stop.flag') }
+}
+$Here = Ctx $ServiceDir
+function Read-State($c = $Here) {
+  if (-not (Test-Path $c.StateFile)) { return $null }
+  try { return (Get-Content $c.StateFile -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
 function Proc($id) {
   if (-not $id) { return $null }
   return Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$id)" -ErrorAction SilentlyContinue
 }
-# 이 작업의 실행기(run-host.js)와 그 실행기가 띄운 서버인지 명령줄·부모로 확인
-function Our-Wrapper($st) { $p = Proc $st.wrapperPid; if ($p -and (Has $p.CommandLine $RunHost)) { return $p } return $null }
-function Our-Server($st) { $p = Proc $st.serverPid; if ($p -and $p.ParentProcessId -eq [int]$st.wrapperPid -and (Has $p.CommandLine $ServerJs)) { return $p } return $null }
+# 이 작업의 실행기(run-host.js)와 그 실행기가 띄운 서버인지 확인: PID 만 보지 않고 명령줄(그 설치의 경로) +
+# 프로세스 생성 시각(state.json 에 적힌 시각과 10초 안)까지 맞아야 함.
+# 같은 폴더에서 수동으로 띄운 서버(명령줄이 같음)나 PID 가 재사용된 다른 프로세스를 끄지 않게
+function Same-Time($proc, $iso) {
+  if (-not $proc -or -not $iso) { return $false }
+  try { $t = [DateTime]::Parse($iso, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return $false }
+  return ([Math]::Abs(($proc.CreationDate.ToUniversalTime() - $t).TotalSeconds) -lt 10)
+}
+function Our-Wrapper($st, $c = $Here) { if (-not $st) { return $null }; $p = Proc $st.wrapperPid; if ($p -and (Has $p.CommandLine $c.RunHost) -and (Same-Time $p $st.wrapperStartedAt)) { return $p } return $null }
+function Our-Server($st, $c = $Here) { if (-not $st) { return $null }; $p = Proc $st.serverPid; if ($p -and (Has $p.CommandLine $c.ServerJs) -and (Same-Time $p $st.startedAt)) { return $p } return $null }
 
 # 프로세스와 그 자식들(codex app-server·codex exec·음성 인식 워커 등)을 함께 끝냄
 function Kill-Tree($id) { & "$env:WINDIR\System32\taskkill.exe" /T /F /PID $id 2>&1 | Out-Null }
 function Task-Running { $t = Get-Task; return ($t -and $t.State -eq 'Running') }
 
-# 이 작업이 띄운 호스트만 끔 (실행기 run-host.js·그 서버·서버의 자식). 수동 start.bat 호스트·다른 프로세스는 건드리지 않음.
-# 다 끝난 것을 확인한 뒤 돌아옴 (restart 가 이전 프로세스와 겹치지 않게)
-function Stop-OurHost {
-  $st = Read-State
-  if ($st -and (Our-Wrapper $st)) {
-    New-Item -ItemType File -Force $StopFlag | Out-Null # 실행기가 보고 재시작하지 않고 0 으로 끝냄
-    $s = Our-Server $st
+# 그 설치의 작업이 띄운 호스트만 끔 (실행기 run-host.js·그 서버·서버의 자식). 수동 호스트·다른 프로세스는 건드리지 않음.
+# 다 끝난 것을 확인하면 $true, 제한 시간 안에 끝나지 않으면 $false (호출한 쪽은 다음 단계로 넘어가지 않음)
+function Stop-OurHost($c = $Here) {
+  $st = Read-State $c
+  if (Our-Wrapper $st $c) {
+    # 실행기가 보고 재시작하지 않고 0 으로 끝냄. 이 실행기 PID 와 시각을 적어 둠 (남은 파일이 나중 실행기를 막지 않게)
+    $flag = '{"wrapperPid":' + [int]$st.wrapperPid + ',"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'
+    [IO.File]::WriteAllText($c.StopFlag, $flag)
+    $s = Our-Server $st $c
     if ($s) { Say "작업 호스트 중지 (pid $($s.ProcessId))"; Kill-Tree $s.ProcessId }
-    for ($i = 0; $i -lt 40 -and (Our-Wrapper $st); $i++) { Start-Sleep -Milliseconds 250 }
+    for ($i = 0; $i -lt 40 -and (Our-Wrapper $st $c); $i++) { Start-Sleep -Milliseconds 250 }
   }
-  if (Task-Running) { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
-  if ($st) {
-    # 작업 중지 뒤에도 남은 이 작업의 프로세스 (실행기가 강제 종료돼 서버만 남은 경우 등)
-    $w = Our-Wrapper $st; if ($w) { Kill-Tree $w.ProcessId }
-    $p = Proc $st.serverPid
-    if ($p -and (Has $p.CommandLine $ServerJs) -and -not (Our-Wrapper $st)) { Say "남은 작업 호스트 중지 (pid $($p.ProcessId))"; Kill-Tree $p.ProcessId }
-  }
+  if (Task-Running) { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null }
+  # 작업 중지 뒤에도 남은 그 실행의 프로세스 (실행기·wscript 가 먼저 끝나 서버만 남은 경우 등). 생성 시각까지 맞는 것만
+  $w = Our-Wrapper $st $c; if ($w) { Kill-Tree $w.ProcessId }
+  $p = Our-Server $st $c
+  if ($p) { Say "남은 작업 호스트 중지 (pid $($p.ProcessId))"; Kill-Tree $p.ProcessId }
+  $ok = $false
   for ($i = 0; $i -lt 60; $i++) {
-    $left = (Task-Running) -or ($st -and ((Our-Wrapper $st) -or ((Proc $st.serverPid) -and (Has (Proc $st.serverPid).CommandLine $ServerJs))))
-    if (-not $left) { break }
+    if (-not ((Task-Running) -or (Our-Wrapper $st $c) -or (Our-Server $st $c))) { $ok = $true; break }
     Start-Sleep -Milliseconds 250
   }
-  Remove-Item $StopFlag -Force -ErrorAction SilentlyContinue
+  Remove-Item $c.StopFlag -Force -ErrorAction SilentlyContinue
+  if (-not $ok) {
+    $left = @()
+    if (Task-Running) { $left += '작업(실행 중)' }
+    if (Our-Wrapper $st $c) { $left += "실행기 pid $($st.wrapperPid)" }
+    if (Our-Server $st $c) { $left += "호스트 pid $($st.serverPid)" }
+    Say "작업 호스트를 끄지 못했습니다: $($left -join ', '). 작업 관리자에서 확인한 뒤 다시 실행하세요."
+  }
+  return $ok
 }
 
 # 창 없는 실행에 쓰는 Windows Script Host(wscript + JScript)가 이 PC에서 동작하는지 (VBScript 는 쓰지 않음)
@@ -341,8 +358,16 @@ switch ($Action) {
     if ($owner -eq 'other-user') { Refuse $t $owner; exit 1 }
     $node = Find-Node
     Need-Wsh $node
-    if ($owner -eq 'ours') { Stop-OurHost }
-    elseif ($owner -eq 'other-install') { Say "다른 설치의 등록을 이 폴더로 바꿉니다: $(($t.Actions | Select-Object -First 1).Arguments)" }
+    if ($owner -eq 'ours') { if (-not (Stop-OurHost)) { exit 4 } }
+    elseif ($owner -eq 'other-install') {
+      # 다른 설치의 작업이 띄운 호스트도 그 설치의 state.json 기준으로 먼저 끔 (새 등록과 관리 대상이 어긋나지 않게)
+      $a = ($t.Actions | Select-Object -First 1).Arguments
+      Say "다른 설치의 등록을 이 폴더로 바꿉니다: $a"
+      $q = @([regex]::Matches($a, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+      $oldRunHost = $q | Where-Object { $_ -match '[\\/]run-host\.js$' } | Select-Object -First 1
+      if ($oldRunHost) { if (-not (Stop-OurHost (Ctx (Split-Path $oldRunHost -Parent)))) { exit 4 } }
+      elseif (Task-Running) { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName }
+    }
     Register $node
     First-Message
     exit (Start-OrReport $node)
@@ -351,11 +376,10 @@ switch ($Action) {
   'restart' {
     $t = Get-Task
     $owner = Owner-Of $t
-    if ($owner -eq 'none') { Say '작업이 등록돼 있지 않습니다. install-service.bat 으로 먼저 등록하세요.'; exit 1 }
+    if ($owner -eq 'none') { Say '작업이 등록돼 있지 않습니다. start.bat 으로 먼저 등록하세요.'; exit 1 }
     if ($owner -ne 'ours') { Refuse $t $owner; exit 1 }
     $node = Find-Node
-    Stop-OurHost
-    $p = Probe $node
+    if (-not (Stop-OurHost)) { exit 4 } # 이전 호스트가 남았으면 새로 시작하지 않음 (그 health 를 새 호스트로 보이지 않게)
     exit (Start-OrReport $node)
   }
 
@@ -365,7 +389,7 @@ switch ($Action) {
     if ($owner -eq 'none') { Say "등록된 작업이 없습니다 ($TaskPath$TaskName)." }
     elseif ($owner -ne 'ours') { Refuse $t $owner; exit 1 }
     else {
-      Stop-OurHost
+      if (-not (Stop-OurHost)) { exit 4 } # 끄지 못했으면 작업을 지우지 않음 (관리 수단이 사라지지 않게)
       Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
       try { # 빈 폴더 \yt-ko-translator 정리
         $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
@@ -378,12 +402,17 @@ switch ($Action) {
     $st = Read-State
     $left = @()
     if (Get-Task) { $left += '작업' }
-    if ($st -and (Our-Wrapper $st)) { $left += "실행기 pid $($st.wrapperPid)" }
-    if ($st -and $st.serverPid -and (Proc $st.serverPid) -and (Has (Proc $st.serverPid).CommandLine $ServerJs)) { $left += "호스트 pid $($st.serverPid)" }
+    if (Our-Wrapper $st) { $left += "실행기 pid $($st.wrapperPid)" }
+    if (Our-Server $st) { $left += "호스트 pid $($st.serverPid)" }
     if ($left.Count) { Say "남은 것: $($left -join ', ')"; exit 1 }
-    Remove-Item $StateFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $Here.StateFile -Force -ErrorAction SilentlyContinue
     Say '남은 작업·프로세스 없음. 이제 로그인 때 자동으로 실행되지 않습니다. 수동 실행: start.bat --foreground (다시 자동 실행: start.bat)'
     exit 0
+  }
+
+  'stop' {
+    # 이 작업이 띄운 호스트만 끔 (작업 등록은 그대로. 다음 로그온·start.bat 에서 다시 뜸)
+    if (Stop-OurHost) { Say '작업 호스트 중지 완료 (작업 밖에서 띄운 호스트는 그대로)'; exit 0 } else { exit 4 }
   }
 
   'status' {

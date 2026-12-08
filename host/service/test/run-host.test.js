@@ -97,12 +97,38 @@ test('호스트를 띄우고 기다림, 비정상 종료면 재시작, 중지 �
   assert.match(readLog(dir), /비정상 종료.*재시작 \(1\/3\)/);
   assert.match(readLog(dir), /yt-ko 호스트 실행 중/); // 서버 출력도 로그로
   // 중지 요청 (restart/uninstall-service 가 하는 것)
-  fs.writeFileSync(path.join(dir, 'service', 'stop.flag'), '');
+  fs.writeFileSync(path.join(dir, 'service', 'stop.flag'), JSON.stringify({ wrapperPid: w.pid, at: Date.now() }));
   process.kill(h2.pid);
   assert.strictEqual(await w.done, 0);
   await waitDown();
   assert.match(readLog(dir), /요청으로 중지됨/);
   assert.ok(!fs.existsSync(path.join(dir, 'service', 'stop.flag')));
+});
+
+test('남은 stop.flag(다른 실행기 것·오래된 것)는 무시하고 재시작, 재시작 대기 중 중지 요청이면 새로 띄우지 않고 0', async () => {
+  const dir = makeHost('stale-flag', 'setTimeout(() => process.exit(4), 400);\n');
+  const flag = path.join(dir, 'service', 'stop.flag');
+  const w = startWrapper(dir, { YTKO_RESTART_DELAY_MS: '3000', YTKO_MAX_RESTARTS: '5' });
+  await waitFor(async () => /서버 시작 pid/.test(readLog(dir)));
+  // 중지 스크립트가 중간에 끊겨 남은 파일 흉내: 다른 PID / 오래된 시각
+  fs.writeFileSync(flag, JSON.stringify({ wrapperPid: w.pid + 1, at: Date.now() }));
+  await waitFor(async () => /재시작 \(1\/5\)/.test(readLog(dir)));
+  fs.writeFileSync(flag, JSON.stringify({ wrapperPid: w.pid, at: Date.now() - 10 * 60000 }));
+  await waitFor(async () => (readLog(dir).match(/서버 시작 pid/g) || []).length >= 2, 8000);
+  assert.ok(alive(w.pid), '남은 파일 때문에 멈춤');
+  // 재시작 대기 중 진짜 중지 요청 (uninstall 이 하는 것)
+  await waitFor(async () => /재시작 \(2\/5\)/.test(readLog(dir)), 8000);
+  const starts = (readLog(dir).match(/서버 시작 pid/g) || []).length;
+  fs.writeFileSync(flag, JSON.stringify({ wrapperPid: w.pid, at: Date.now() }));
+  assert.strictEqual(await w.done, 0);
+  assert.match(readLog(dir), /재시작 대기 중 중지 요청/);
+  await sleep(3500);
+  assert.strictEqual((readLog(dir).match(/서버 시작 pid/g) || []).length, starts, '중지 뒤 새로 띄움');
+  // 다음 명시적 시작은 막지 않음 (실행기가 시작할 때 남은 파일을 지움)
+  fs.writeFileSync(flag, JSON.stringify({ wrapperPid: 1, at: Date.now() }));
+  const w2 = startWrapper(dir, { YTKO_MAX_RESTARTS: '0' });
+  assert.strictEqual(await w2.done, 4);
+  assert.ok(!fs.existsSync(flag));
 });
 
 test('계속 죽으면 3번 재시작 후 서버 종료 코드로 끝남 (작업 스케줄러에 실패 전달)', async () => {
@@ -187,8 +213,7 @@ test('Windows: 작업 정의(XML) 설정값', { skip: !IS_WIN }, () => {
   assert.strictEqual(tag('StopIfGoingOnBatteries'), 'false');
   assert.strictEqual(tag('ExecutionTimeLimit'), 'PT0S');
   assert.strictEqual(tag('Hidden'), 'false');
-  assert.strictEqual(tag('Interval'), 'PT1M');
-  assert.strictEqual(tag('Count'), '3');
+  assert.doesNotMatch(xml, /RestartOnFailure/); // 재시작은 run-host.js 만 (횟수 겹침 방지)
   assert.match(tag('Command'), /\\wscript\.exe$/i);
   const args = tag('Arguments').replace(/&quot;/g, '"');
   assert.ok(args.includes(`"${path.join(dir, 'service', 'run-hidden.wsf')}"`), args);
@@ -197,4 +222,24 @@ test('Windows: 작업 정의(XML) 설정값', { skip: !IS_WIN }, () => {
   assert.ok(!args.includes('--port'), '기본 포트인데 --port 가 붙음');
   assert.strictEqual(tag('WorkingDirectory'), dir);
   assert.match(xml, /<UserId>S-1-5-[\d-]+<\/UserId>/); // Principal 은 SID
+});
+
+test('Windows: 오래된 state.json 이 같은 폴더의 수동 호스트를 가리켜도 stop/uninstall 은 끄지 않음', { skip: !IS_WIN }, async () => {
+  const dir = makeHost('stale-state');
+  const manual = spawn(process.execPath, ['server.js'], { cwd: dir, env: { ...envFor(dir), PORT: String(PORT) }, windowsHide: true, stdio: 'ignore' });
+  await waitFor(health);
+  // 지난 작업 실행이 남긴 state.json: 실행기는 이미 없고, 서버 PID 가 (재사용돼) 같은 server.js 명령줄의 수동 호스트를 가리킴
+  const dead = spawn(process.execPath, ['-e', '0']);
+  await new Promise((r) => dead.on('exit', r));
+  const old = new Date(Date.now() - 3600e3).toISOString();
+  fs.writeFileSync(path.join(dir, 'service', 'state.json'), JSON.stringify({ wrapperPid: dead.pid, wrapperStartedAt: old, serverPid: manual.pid, startedAt: old, port: PORT }));
+  const env = { ...envFor(dir), YTKO_TASK_PATH: '\\yt-ko-translator-unittest\\', YTKO_TASK_NAME: `none-${process.pid}` }; // 없는 작업
+  for (const action of ['stop', 'uninstall']) {
+    const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'service', 'service.ps1'), action], { env, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, `${action}: ${r.stdout} ${r.stderr}`);
+    assert.ok(alive(manual.pid), `${action} 가 수동 호스트를 끔: ${r.stdout}`);
+  }
+  assert.strictEqual((await health()).pid, manual.pid);
+  manual.kill();
+  await waitDown();
 });
