@@ -290,7 +290,11 @@
     s.tcache = await loadCache(s);
     return st === s;
   }
-  const requestStt = (s, at) => send({ type: 'stt-start', videoId: s.videoId, from: Math.max(0, at - 5), lang: s.sttLang, engine: s.sttEngine });
+  function requestStt(s, at) {
+    // Transcribe 2 워커가 실제 탐색 시각을 기준으로 앞 문맥을 읽고 겹치는 줄을 자릅니다.
+    const from = Math.max(0, s.sttEngine === 'transcribe2' ? at : at - 5);
+    return send({ type: 'stt-start', videoId: s.videoId, from, lang: s.sttLang, engine: s.sttEngine });
+  }
 
   // 지금 영상의 번역 결과 (자막 시각 키 -> 번역문). 말투·엔진을 바꿀 때 새 번역이 올 때까지 임시로 표시
   function currentTranslations() {
@@ -372,7 +376,8 @@
       s.sttLang = source !== 'auto' ? baseLang(source) : ''; // '' = Whisper 자동 감지
       s.info.engine = s.sttEngine;
       s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진
-      if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}`, s.sttLang))) return;
+      const cacheVersion = s.sttEngine === 'transcribe2' ? '.turns2' : '';
+      if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}${cacheVersion}`, s.sttLang))) return;
       const r = await requestStt(s, curTime());
       if (st !== s) return;
       // 고른 엔진만 씀 (미설치·실패면 호스트가 사유와 함께 오류로 끝냄. 설정은 바꾸지 않음)

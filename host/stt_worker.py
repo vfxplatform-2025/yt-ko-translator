@@ -978,7 +978,16 @@ class Transcribe2Engine:
             i += len(batch)
             first = False
             todo = [w for w in batch if not (T2_SKIP_SILENT and w[2] < 0.2)]
-            cues = [c for c in self.run_batch(pcm, todo, lang, sess, segs) if c["s"] >= a - 0.3] if todo else []
+            cues = []
+            if todo:
+                for cue in self.run_batch(pcm, todo, lang, sess, segs, a):
+                    tail = cue.pop("seek_tail", None)
+                    if cue["e"] <= a:
+                        continue
+                    if cue["s"] >= a - 0.3:
+                        cues.append(cue)
+                    elif tail:
+                        cues.append(tail)
             self.emitted += len(cues)
             yield sorted(cues, key=lambda c: c["s"]), batch[-1][1], detected, self.name
         yield [], b, detected, self.name
@@ -989,18 +998,18 @@ class Transcribe2Engine:
         top = max(probs, key=probs.get)
         return top if top in T2_LANGS and probs[top] >= 0.9 else None
 
-    def run_batch(self, pcm, wins, lang, sess, segs):
+    def run_batch(self, pcm, wins, lang, sess, segs, seek):
         if self.emitted and fault("exit_after_first"):
             log("시험용 워커 종료 (STT_T2_FAULT=exit_after_first)")
             os._exit(3)
         audios = [pcm[int(w0 * SR): int(w1 * SR)] for w0, w1, _ in wins]
         langs = [lang] * len(wins) if lang else [self.pin_lang(x) for x in audios] if T2_LANG_MODE == "pin" else None
-        cues = self.recognize(audios, [(w0, w1) for w0, w1, _ in wins], langs, lang, sess, segs)
+        cues = self.recognize(audios, [(w0, w1) for w0, w1, _ in wins], langs, lang, sess, segs, seek)
         if not lang and T2_REFILL:
-            cues = sorted(cues + self.refill(pcm, wins, cues, sess, segs), key=lambda c: c["s"])
+            cues = sorted(cues + self.refill(pcm, wins, cues, sess, segs, seek), key=lambda c: c["s"])
         return cues
 
-    def refill(self, pcm, wins, cues, sess, segs):
+    def refill(self, pcm, wins, cues, sess, segs, seek):
         """언어 자동일 때: 결과 줄이 덮지 못한 말소리(REFILL_MIN 초 이상)만 그 구간 소리로 언어를 감지해 그 언어를 지정해
         다시 받아씀. 실측: auto 는 한 창의 주 언어와 다른 짧은 발화를 번역하지 않고 통째로 빠뜨림
         (synthEnJa01 52~58초 일본어, zj4nBolMtq8 74.9초 한국어 내레이션)"""
@@ -1027,13 +1036,13 @@ class Transcribe2Engine:
                 todo.append(((a0, a1), audio, lg))
         if not todo:
             return []
-        got = self.recognize([x[1] for x in todo], [x[0] for x in todo], [x[2] for x in todo], None, sess, segs)
+        got = self.recognize([x[1] for x in todo], [x[0] for x in todo], [x[2] for x in todo], None, sess, segs, seek)
         got = [c for c in got if not repeats(c, cues)]
         if got:
             log(f"빠진 말소리 {len(todo)}곳을 그 언어로 다시 받아씀 ({','.join(x[2] for x in todo)}): {len(got)}줄")
         return got
 
-    def recognize(self, audios, spans, langs, lang, sess, segs):
+    def recognize(self, audios, spans, langs, lang, sess, segs, seek):
         """오디오 조각들을 한 번에 받아쓰고 단어 정렬해 자막으로. spans: 조각마다 영상 시각 (시작, 끝)"""
         try:
             if self.emitted and fault("oom_after_first"):
@@ -1068,7 +1077,8 @@ class Transcribe2Engine:
             if not text.strip():
                 continue
             chunks = al.get("chunks") or []
-            if not chunks or any(c["timestamp"][1] - c["timestamp"][0] > MAX_TOKEN_SEC for c in chunks):
+            has_alignment = chunks and all(c["timestamp"][1] - c["timestamp"][0] <= MAX_TOKEN_SEC for c in chunks)
+            if not has_alignment:
                 log(f"[{w0:.1f}-{w1:.1f}] 단어 정렬 실패 -> 말소리 구간 시각으로 대신 ({al.get('alignment_error')})")
                 words = spread_words(text, segs, w0, w1)
             else:
@@ -1094,6 +1104,12 @@ class Transcribe2Engine:
                 c["l"] = fixed or self.cue_lang(c["o"], sess, audio, latin)
                 if text_script_lang(c["o"]) == "latin" and not fixed:
                     latin = c["l"]
+                # 미인식 구간 재시도에는 원래 cue를 쓰고, 탐색 위치에 걸친 줄은 정렬된 단어의 뒷부분만 내보냄
+                if has_alignment and c["s"] < seek - 0.3 and c["e"] > seek:
+                    tail = [w for w in words if w.start >= c["s"] - 0.01 and seek - 0.3 < w.end <= c["e"] + 0.01]
+                    tail_text = collapse_repeats("".join(w.word for w in tail).strip())
+                    if tail_text.strip("".join(PUNCT) + " "):
+                        c["seek_tail"] = {**c, "s": round(max(seek, tail[0].start), 2), "o": tail_text}
                 cues.append(c)
         return cues
 

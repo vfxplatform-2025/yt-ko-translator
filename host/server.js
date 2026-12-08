@@ -453,8 +453,8 @@ function saveTranscript(job) {
   } catch (_) {}
 }
 
-// 자막 분리 방식이 바뀌면 단어 시간 정보가 없는 예전 캐시는 다시 받아쓴다.
-const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.turns1.json`);
+// 예전 Transcribe 2 결과에는 탐색 위치에 걸친 줄이 빠질 수 있음. 다른 엔진의 캐시는 그대로 사용.
+const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.${engine === 'transcribe2' ? 'turns2' : 'turns1'}.json`);
 
 function loadCached(job, engine) {
   const file = transcriptFile(job.videoId, job.lang, engine);
