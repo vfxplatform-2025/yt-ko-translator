@@ -53,13 +53,13 @@ function checkHost() {
       el.classList.add('ok');
       // 설치되지 않은 음성 인식 모델·번역 엔진은 고를 수 없게.
       // save: 저장된 선택이 이 PC에 없는 것이면 설치된 첫 항목으로 바꿔 저장 (번역 엔진).
-      // 음성 인식 모델은 저장하지 않음: 호스트가 이번 요청만 Whisper 로 대신하고, 설정은 고른 그대로 둠
-      // (설정은 PC 사이에 동기화되므로, Transcribe 2 를 설치한 PC 에서는 그대로 Transcribe 2 를 씀)
+      // 음성 인식 모델은 바꿔 저장하지 않음 (설정은 PC 사이에 동기화되므로 고른 그대로 둠).
+      // 미설치 엔진이면 호스트가 받아쓰지 않고 사유를 보여 줌 (다른 엔진으로 대신하지 않음)
       const mark = (sel, ready, keyOf, save) => {
         for (const o of sel.options) {
           const ok = !ready || ready[keyOf(o.value)];
           o.disabled = !ok && (save || o.value !== sel.value);
-          o.textContent = o.textContent.replace(/ \(미설치[^)]*\)$/, '') + (ok ? '' : save ? ' (미설치)' : ' (미설치 · Whisper 사용)');
+          o.textContent = o.textContent.replace(/ \(미설치[^)]*\)$/, '') + (ok ? '' : ' (미설치)');
         }
         const cur = sel.options[sel.selectedIndex];
         const first = [...sel.options].find((o) => !o.disabled);
@@ -101,13 +101,12 @@ function render(r) {
   // 원문 -> 번역 칩
   let src, how;
   if (i.mode === 'stt') {
-    const eng = ENGINE_NAMES[i.used || i.engine] || '음성 인식';
+    const eng = ENGINE_NAMES[i.used || i.engine] || '음성 인식'; // 실제 받아쓴 엔진 (Haas 가 일본어가 아니면 Whisper)
     if (i.source !== 'auto') { src = langName(i.source); how = `${eng} · 언어 지정`; }
     else if (i.detected) { src = langName(i.detected); how = `${eng} · 자동 감지`; }
     else { src = '감지 중…'; how = eng; }
+    // Haas 엔진 안의 동작: 일본어가 아니면 같은 Haas 환경의 Whisper 로 받아씀 (다른 엔진으로 넘긴 것이 아님)
     if (i.engine === 'haas' && i.used === 'whisper') how += ' (일본어가 아니라 Whisper 사용)';
-    // 요청한 엔진 대신 Whisper 를 쓴 경우: 실제 엔진과 사유 (이 영상의 현재 요청 기준)
-    else if (i.fallback) how += ` (${ENGINE_NAMES[i.requested] || i.requested || '요청 엔진'} 대신 · ${i.fallback})`;
   } else if (i.mode === 'captions') {
     src = trackLabel(i);
     how = `유튜브 자막 · ${i.source === 'auto' ? '자동 선택' : '언어 지정'}`;

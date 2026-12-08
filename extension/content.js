@@ -125,8 +125,8 @@
   };
   const curTime = () => getVideo()?.currentTime ?? 0;
   const keyOf = (c) => Math.round(c.s * 10);
-  // 번역 캐시 키: 요청 엔진이 아닌 엔진(Whisper 대체)이 받아쓴 줄은 엔진 이름을 붙여, 다음에 요청 엔진으로 받아쓴
-  // 같은 시각의 다른 줄에 이전 번역이 붙지 않게 함
+  // 번역 캐시 키: 엔진마다 원문 키가 따로(stt-<엔진>-<언어>)라 다른 엔진의 같은 시각 번역은 섞이지 않음.
+  // 혹시 고른 엔진이 아닌 워커가 받아쓴 줄(c.u)이 오면 엔진 이름을 붙여 따로 둠 (지금은 다른 엔진으로 대신하지 않으므로 방어용)
   const tkeyOf = (s, c) => (c.u && c.u !== s.srcEngine && s.mode === 'stt' ? `${c.u}:` : '') + keyOf(c);
 
   function ensureOverlay() {
@@ -371,15 +371,11 @@
       s.asr = true;
       s.sttLang = source !== 'auto' ? baseLang(source) : ''; // '' = Whisper 자동 감지
       s.info.engine = s.sttEngine;
-      s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진 (호스트가 다른 엔진으로 대체해도 그대로)
+      s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진
       if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}`, s.sttLang))) return;
       const r = await requestStt(s, curTime());
       if (st !== s) return;
-      // 고른 엔진이 이 PC에 설치되지 않았으면 호스트가 Whisper 로 대신함 (설정은 PC 사이에 동기화되므로).
-      // 이번 요청에만 적용하고 설정(sttEngine)에는 다시 쓰지 않음
-      s.info.requested = s.sttEngine;
-      if (r.ok && r.engine && r.engine !== s.sttEngine) s.sttEngine = s.info.engine = r.engine;
-      if (r.ok) s.info.fallback = r.fallback || '';
+      // 고른 엔진만 씀 (미설치·실패면 호스트가 사유와 함께 오류로 끝냄. 설정은 바꾸지 않음)
       if (!r.ok) {
         s.fatal = r.unreachable ? HOST_DOWN : `음성 인식 오류: ${r.error}`;
         showStatus(s.fatal, true);
@@ -441,7 +437,6 @@
         s.sttState = r.state;
         s.sttProg = typeof r.prog === 'number' ? r.prog : null;
         if (r.used) s.info.used = r.used;
-        if (typeof r.fallback === 'string' && r.fallback) s.info.fallback = r.fallback; // 실행 중 Whisper 로 대체된 사유
         if (r.lang) {
           s.info.detected = r.lang;
           if (!s.srcLang) {
@@ -456,7 +451,9 @@
           pump(s);
         }
         if (r.state === 'error') {
+          // 받은 자막과 since 는 그대로. 다시 켜거나 다른 위치로 이동하면 같은 엔진으로 이어서 다시 시도
           s.fatal = `음성 인식 오류: ${r.msg}`;
+          s.sttErr = true;
           break;
         }
         if (r.state === 'done' && s.sttSince >= r.total) s.sttDone = true;
@@ -623,8 +620,9 @@
         const near = s.cues[k] && s.cues[k].s < t + 40;
         if (!near) {
           s.lastSeekStart = Date.now();
-          requestStt(s, t);
-          if (!s.sttPolling) pollStt(s);
+          if (s.sttErr) { s.sttErr = false; s.fatal = ''; } // 오류 뒤 이동: 같은 엔진으로 다시 시도
+          // 시작 요청이 호스트에 닿은 뒤에 확인 시작 (먼저 확인하면 이전 오류 상태를 보고 바로 멈춤)
+          requestStt(s, t).then(() => { if (st === s && !s.sttPolling) pollStt(s); });
         }
       }
     }

@@ -1,5 +1,5 @@
 """Transcribe 2 설치 검증 (setup 스크립트가 실행). 이 PC의 GPU 에서 실제로 받아쓰기와 단어 정렬까지 되는지 확인.
-실패하면 0이 아닌 코드로 끝나며, setup 은 Transcribe 2 환경을 지우고 Whisper 만 씀.
+실패하면 0이 아닌 코드로 끝나며, setup 은 새로 만든 Transcribe 2 환경을 지움 (기존 환경이 있으면 그대로 둠).
   python check_transcribe2.py          # CUDA·bf16·정렬 함수만 (빠름)
   python check_transcribe2.py --model  # 모델을 내려받아(약 4.3GB) 1.5초 소리로 받아쓰기+정렬까지
 """
@@ -30,10 +30,10 @@ name = torch.cuda.get_device_name(0)
 cap = torch.cuda.get_device_capability(0)
 total = torch.cuda.get_device_properties(0).total_memory / 2**30
 print(f"GPU: {name} (sm_{cap[0]}{cap[1]}, {total:.1f}GB), torch {torch.__version__}, 지원 아키텍처 {torch.cuda.get_arch_list()}")
-# stt_worker.T2_MIN_VRAM 과 같은 기준: 2B 는 16GB 에서만 검증, 그보다 작은 GPU 는 Whisper
+# stt_worker.T2_MIN_VRAM 과 같은 기준: 2B 는 16GB 에서만 검증, 10GB 미만 GPU 에는 설치하지 않음
 min_vram = float(os.environ.get("T2_MIN_VRAM", "10"))
 if total < min_vram:
-    fail(f"GPU 메모리 {total:.1f}GB < {min_vram:g}GB: Transcribe 2 검증 범위 밖이라 Whisper 사용")
+    fail(f"GPU 메모리 {total:.1f}GB < {min_vram:g}GB: Transcribe 2 검증 범위 밖 (팝업에서 Whisper 를 고르세요)")
 try:
     x = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
     (x @ x).float().sum().item()

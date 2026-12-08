@@ -2,7 +2,7 @@
 # Linux(Rocky 9 등) 최초 설치 스크립트. 시스템 패키지는 설치하지 않고 필요한 명령만 안내합니다.
 # 하는 일: uv 설치(사용자 영역) -> host/.venv 생성(Python 3.12) -> yt-dlp, faster-whisper 등 설치
 #          -> NVIDIA GPU 가 있으면 기본 음성 인식 Cohere Transcribe 2 (host/engines/transcribe2/.venv, 별도 환경)
-# Transcribe 2 설치·검증에 실패해도 Whisper 는 그대로 설치·동작합니다 (호스트가 Whisper 로 대신 받아씀).
+# Transcribe 2 설치·검증에 실패해도 Whisper 는 그대로 설치됩니다 (팝업에서 Whisper 를 고르면 사용).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -65,19 +65,32 @@ PY
 
 echo "== 5) Cohere Transcribe 2 (기본 음성 인식, NVIDIA GPU 전용, 약 7GB + 모델 4.3GB) =="
 if [ "$have_gpu" = "0" ]; then
-  echo "GPU 없음 -> Transcribe 2 는 설치하지 않습니다. 음성 인식은 Whisper small(CPU)로 동작합니다."
+  echo "[안내] GPU 없음 -> Transcribe 2 는 설치하지 않습니다. 팝업의 음성 인식 모델에서 Whisper를 선택하세요 (기본 선택 Transcribe 2 그대로면 음성 인식이 오류로 끝남)"
 else
   # torch CUDA 빌드: 기본 cu128 (드라이버 570 이상, RTX 50 포함 sm_75~sm_120 검증).
   # 드라이버만 보고 다른 빌드로 바꾸지 않음. 필요하면 T2_TORCH_CUDA 로 직접 지정 (그 빌드로도 아래 검증을 통과해야 사용)
   T2_TORCH_CUDA="${T2_TORCH_CUDA:-cu128}"
-  T2PY=engines/transcribe2/.venv/bin/python
-  if uv venv --allow-existing --python 3.12 engines/transcribe2/.venv &&
-     uv pip install --python "$T2PY" --index-url "https://download.pytorch.org/whl/$T2_TORCH_CUDA"        --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match        "torch==2.11.0+$T2_TORCH_CUDA" "torchaudio==2.11.0+$T2_TORCH_CUDA" -r requirements-transcribe2.txt &&
-     "$T2PY" check_transcribe2.py --model; then   # 이 GPU 에서 받아쓰기+단어 정렬까지 확인 (모델도 이때 내려받음)
+  # 새 환경(.venv.new)에 설치·검증한 뒤에만 기존 환경(.venv)과 바꿈: 갱신 중 다운로드·검증이 실패해도 기존 환경은 그대로
+  T2DIR=engines/transcribe2
+  T2NEW="$T2DIR/.venv.new"
+  rm -rf "$T2NEW"
+  if uv venv --relocatable --python 3.12 "$T2NEW" &&
+     uv pip install --python "$T2NEW/bin/python" --index-url "https://download.pytorch.org/whl/$T2_TORCH_CUDA" \
+       --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match \
+       "torch==2.11.0+$T2_TORCH_CUDA" "torchaudio==2.11.0+$T2_TORCH_CUDA" -r requirements-transcribe2.txt &&
+     "$T2NEW/bin/python" check_transcribe2.py --model; then   # 이 GPU 에서 받아쓰기+단어 정렬까지 확인 (모델도 이때 내려받음)
+    rm -rf "$T2DIR/.venv.old"
+    if [ -d "$T2DIR/.venv" ]; then mv "$T2DIR/.venv" "$T2DIR/.venv.old"; fi
+    mv "$T2NEW" "$T2DIR/.venv"
+    rm -rf "$T2DIR/.venv.old"
     echo "[OK] Transcribe 2"
   else
-    echo "[경고] Transcribe 2 설치 또는 검증에 실패해 지웁니다. 음성 인식은 Whisper 로 동작합니다."
-    rm -rf engines/transcribe2/.venv
+    rm -rf "$T2NEW"
+    if [ -x "$T2DIR/.venv/bin/python" ]; then
+      echo "[경고] Transcribe 2 갱신에 실패했습니다. 기존 Transcribe 2 환경을 그대로 씁니다 (나중에 다시 실행하세요)."
+    else
+      echo "[경고] Transcribe 2 를 설치하지 못했습니다 (위 [실패] 줄이 사유). 팝업의 음성 인식 모델에서 Whisper를 선택하세요 (기본 선택 Transcribe 2 그대로면 음성 인식이 오류로 끝남)"
+    fi
   fi
 fi
 echo

@@ -1,8 +1,8 @@
 """STT 워커: yt-dlp로 오디오를 받고 음성 인식 엔진으로 받아쓰기를 하며, 결과 자막(cue)을 조금씩 stdout(JSON lines)으로 내보냅니다.
 node server.js가 엔진마다 그 엔진의 가상환경 Python으로 실행합니다 (환경변수 STT_ENGINE = transcribe2 | whisper | haas | qwen | nemotron).
 모델은 처음 요청 때 한 번만 로드해 계속 유지합니다.
-  transcribe2: Cohere Transcribe 2 (2B, 14개 언어, 기본). 지원하지 않는 언어·GPU 없음·로드 실패·GPU 메모리 부족이면
-           fallback 이벤트를 내고 멈추며, 서버가 Whisper 워커로 넘겨 이어서 처리
+  transcribe2: Cohere Transcribe 2 (2B, 14개 언어, 기본). GPU 없음·로드 실패·GPU 메모리 부족·지원하지 않는 언어 지정이면
+           다른 엔진으로 넘기지 않고 작업을 오류로 끝냄 (사유는 팝업에 표시, 다시 요청하면 같은 엔진으로 재시도)
   whisper: faster-whisper (다국어)
   haas   : Haas-ja (일본어 전용). 일본어가 아니면 같은 환경의 Whisper 로 처리, 언어 자동이면 Whisper 로 먼저 감지
   qwen   : Qwen3-ASR 1.7B + Qwen3-ForcedAligner (다국어, 단어 단위 시간)
@@ -13,7 +13,6 @@ stdin : {"cmd":"start","videoId":"...","from":123.4,"lang":"","covered":[[a,b],.
 stdout: {"ev":"status","videoId":..,"req":"<요청 언어>","state":"downloading|loading|transcribing|done|error","msg":"..","prog":0~1}
         {"ev":"cues","videoId":..,"req":"<요청 언어>","cues":[{"s":..,"e":..,"o":"..","l":"<그 줄의 언어, Whisper 만>"}],"lang":"<감지된 언어>","used":"<실제 쓴 엔진>","cov":[a,b]}
           cov: 이번에 처리를 마친 구간 (대체 엔진에 넘길 때 다시 처리하지 않도록)
-        {"ev":"fallback","videoId":..,"req":..,"reason":"..","covered":[[a,b],..]}   (transcribe2 만: Whisper 로 넘겨 달라는 요청)
         작업은 (videoId, 요청 언어) 단위이며, 모든 이벤트에 요청 언어가 "req"로 붙습니다.
 """
 import glob
@@ -652,7 +651,7 @@ T2_REVISIONS = {
     "CohereLabs/cohere-transcribe-2.0-nano": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
 }
 T2_REVISION = os.environ.get("T2_REVISION", T2_REVISIONS.get(T2_MODEL, "")) or None
-# 2B 는 16GB GPU 에서만 검증. GPU 전체 메모리가 이 값(GB) 미만이면 Whisper 로 (검증 범위 밖). 0 이면 끔
+# 2B 는 16GB GPU 에서만 검증. GPU 전체 메모리가 이 값(GB) 미만이면 받아쓰지 않고 오류 (검증 범위 밖). 0 이면 끔
 T2_MIN_VRAM = float(os.environ.get("T2_MIN_VRAM", "10"))
 T2_WINDOW = float(os.environ.get("T2_WINDOW", "30"))  # 한 번에 넣는 창 길이(초). 모델 자동 분할(35초)보다 짧게
 T2_BATCH = int(os.environ.get("T2_BATCH", "4"))  # 첫 창 뒤로 한 번에 처리할 창 수
@@ -660,26 +659,37 @@ T2_INPUT = os.environ.get("T2_INPUT", "windows")  # windows: 쉼에서 끊은 �
 # 1 이면 말소리(VAD)가 거의 없는 창은 건너뜀. 기본 0: 실측에서 VAD 가 놓친 노래·짧은 감탄을 받아쓰고 음악 구간 환각은 없었음
 T2_SKIP_SILENT = os.environ.get("T2_SKIP_SILENT", "0") == "1"
 T2_LANG_MODE = os.environ.get("T2_LANG_MODE", "auto")  # 언어 자동일 때 auto: 모델 자동 / pin: 창마다 확실하면 언어 지정
-T2_FAULT = os.environ.get("STT_T2_FAULT", "")  # 대체 경로 시험용: nogpu | load | oom_after_first | exit_after_first
-# 언어 라우팅 기준 (whisper-small 언어 확률, 분모는 전체 언어)
-ROUTE_MIN = float(os.environ.get("T2_ROUTE_MIN", "0.8"))  # 세션 시작: 지원 언어 확률 합이 이 이상이면 Transcribe 2
-UNSUPPORTED_MAX = 0.2  # 진행 중(탐색·다음 구간): 지원 언어 합이 이 이하면 확실한 미지원 언어로 보고 Whisper 로
-DETECT_MIN_VOICED = 4.0  # 감지에 필요한 최소 말소리(초). 모자라면 Whisper
+T2_FAULT = os.environ.get("STT_T2_FAULT", "")  # 실패 경로 시험용: nogpu | load | oom_after_first | exit_after_first
+T2_FAULT_ONCE = os.environ.get("STT_T2_FAULT_ONCE", "")  # 시험용: 이 파일이 없을 때 한 번만 장애 (재시도 시험)
+
+
+def fault(kind):
+    """시험용 장애를 낼 차례인지. STT_T2_FAULT_ONCE 면 표시 파일을 만들고 한 번만"""
+    if T2_FAULT != kind:
+        return False
+    if T2_FAULT_ONCE:
+        if os.path.exists(T2_FAULT_ONCE):
+            return False
+        open(T2_FAULT_ONCE, "w").close()
+    return True
+# 언어 감지(whisper-small)는 엔진을 고르는 데 쓰지 않고, 줄마다 언어 표시(cue_lang)와 빠진 말소리 다시 받아쓰기에만 씀
+DETECT_MIN_VOICED = 4.0  # 감지에 필요한 최소 말소리(초)
 DETECT_LOOKAHEAD = 300.0  # 감지용 말소리를 찾는 범위(초). 오디오는 이미 받아 두었으므로 기다리지 않음
 DETECT_SAMPLE = 30.0
-REGION_MIN_VOICED = 12.0  # 탐색 위치가 미지원 언어인지 판단에 필요한 말소리(초)
-WINDOW_MIN_VOICED = 6.0  # 창 하나가 미지원 언어인지 판단에 필요한 말소리(초)
+HINT_MIN = 0.5  # 영상 언어 감지 결과를 참고 언어로 쓰는 최소 확률 (낮으면 표시하지 않음)
+LATIN_HINT_MIN = 0.3  # 라틴 문자 줄의 언어를 소리로 고를 때 최소 확률 (낮으면 줄 언어를 비워 둠)
 T2_REFILL = os.environ.get("T2_REFILL", "1") == "1"  # 언어 자동일 때 빠진 말소리를 그 구간 언어로 다시 받아씀
 REFILL_MIN = 1.2  # 다시 받아쓸 빠진 말소리의 최소 길이(초)
 MAX_TOKEN_SEC = 8.0  # 정렬된 한 단어(토큰)가 이보다 길면 정렬 실패로 보고 구간 시각으로 대신
 
 
-class Fallback(Exception):
-    """Transcribe 2 를 쓸 수 없어 Whisper 로 넘겨야 함 (사유는 팝업에 표시)"""
+class T2Error(Exception):
+    """Transcribe 2 로 받아쓸 수 없음: 작업을 오류로 끝내고 사유를 팝업에 표시 (다른 엔진으로 넘기지 않음)"""
 
-    def __init__(self, reason):
-        super().__init__(reason)
-        self.reason = reason
+    def __init__(self, reason, retry=True):
+        msg = f"Transcribe 2: {reason} — " + ("다시 시도하거나 팝업에서 Whisper를 선택하세요" if retry else "Whisper를 선택하세요")
+        super().__init__(msg)
+        self.msg = msg
 
 
 class LangDetector:
@@ -737,7 +747,9 @@ def align_lang(text, lang):
         return "ja"
     if any(0x4E00 <= ord(ch) <= 0x9FFF for ch in text):
         return "zh"
-    return lang
+    if lang:
+        return lang
+    return "ko" if any(0xAC00 <= ord(ch) <= 0xD7A3 for ch in text) else "en"  # 참고 언어가 없을 때: 단어 단위 정렬
 
 
 def has_latin_words(text):
@@ -850,8 +862,8 @@ def spread_words(text, segs, w0, w1):
 
 
 class Transcribe2Engine:
-    """Cohere Transcribe 2 (14개 언어). 지원하지 않는 언어·GPU 없음·로드 실패·메모리 부족이면 Fallback 을 던지고
-    서버가 Whisper 워커로 넘김 (이미 처리한 구간과 자막은 그대로 두고 나머지만)"""
+    """Cohere Transcribe 2 (14개 언어). GPU 없음·로드 실패·메모리 부족·지원하지 않는 언어 지정이면 T2Error
+    (작업은 오류로 끝나고 이미 낸 자막은 서버에 남음. 다시 요청하면 처리한 구간은 건너뛰고 이어서)"""
 
     name = "transcribe2"
 
@@ -865,13 +877,13 @@ class Transcribe2Engine:
     def load(self):
         if self.model is not None:
             return
-        if T2_FAULT == "nogpu" or not torch.cuda.is_available():
-            raise Fallback("GPU 없음")
+        if fault("nogpu") or not torch.cuda.is_available():
+            raise T2Error("GPU 없음 (NVIDIA GPU 필요)", retry=False)
         total = torch.cuda.get_device_properties(0).total_memory / 2**30
         if total < T2_MIN_VRAM:
-            raise Fallback(f"GPU 메모리 {total:.0f}GB (Transcribe 2 는 {T2_MIN_VRAM:g}GB 이상에서 사용)")
+            raise T2Error(f"GPU 메모리 {total:.0f}GB ({T2_MIN_VRAM:g}GB 이상에서만 검증됨)", retry=False)
         try:
-            if T2_FAULT == "load":
+            if fault("load"):
                 raise RuntimeError("시험용 로드 실패 (STT_T2_FAULT=load)")
             log(f"모델 불러오기: {T2_MODEL} ({T2_REVISION or '최신'})")
             kw = {"revision": T2_REVISION} if T2_REVISION else {}
@@ -881,7 +893,7 @@ class Transcribe2Engine:
                 T2_MODEL, device_map="cuda", dtype=torch.bfloat16, use_kernels=False, **kw).eval()
         except Exception as e:  # noqa: BLE001
             self.release()
-            raise Fallback(f"모델 로드 실패: {str(e)[:200]}") from e
+            raise T2Error(f"모델 로드 실패 ({str(e)[:200]})") from e
 
     def release(self):
         self.model = self.proc = None
@@ -906,26 +918,22 @@ class Transcribe2Engine:
                 "voiced": voiced}
 
     def route(self, pcm, a, lang):
-        """언어 지정이면 지원 여부만. 자동이면 영상(세션)마다 한 번 감지해 정하고, 이후 탐색 위치가 확실한 미지원
-        언어일 때만 Whisper 로 넘김 (낮은 확률 하나로 바꾸지 않음)"""
+        """언어 지정이면 지원 여부만 확인. 자동이면 영상(세션)마다 한 번 감지해 줄 언어 표시의 참고로만 씀
+        (감지 결과로 엔진을 바꾸지 않음: 지원하지 않는 언어가 섞여도 Transcribe 2 auto 로 받아씀)"""
         if lang:
             if lang not in T2_LANGS:
-                raise Fallback(f"지원하지 않는 언어 ({lang})")
+                raise T2Error(f"이 언어({lang})를 지원하지 않음", retry=False)
             return {"lang": lang}
         sess = self.session.get(id(pcm))
         if sess is None:
             info = self.detect(pcm, a)
-            if info is None:
-                raise Fallback("언어 감지에 쓸 말소리 부족")
-            log(f"[{a:.1f}] 언어 감지: {info['top']} {info['p']:.2f}, 지원 언어 합 {info['sup']:.2f}")
-            if info["sup"] < ROUTE_MIN:
-                raise Fallback(f"지원하지 않는 언어로 보임 ({info['top']} {info['p']:.2f})")
-            self.session = {id(pcm): info}
-            return info
-        if a > 1.0:
-            info = self.detect(pcm, a, a + 120)
-            if info and info["voiced"] >= REGION_MIN_VOICED and info["sup"] <= UNSUPPORTED_MAX:
-                raise Fallback(f"{a:.0f}초부터 지원하지 않는 언어 ({info['top']} {info['p']:.2f})")
+            sess = {}
+            if info:
+                log(f"[{a:.1f}] 언어 감지(참고): {info['top']} {info['p']:.2f}, 지원 언어 합 {info['sup']:.2f}")
+                # 확실할 때만(지원 언어가 1위이고 HINT_MIN 이상) 참고 언어로 씀. 아니면 줄마다 글자 종류로만 판단
+                if info["top"] in T2_LANGS and info["p"] >= HINT_MIN:
+                    sess = {"lang": info["top"], "p": info["p"]}
+            self.session = {id(pcm): sess}
         return sess
 
     def windows(self, pcm, a, b, segs):
@@ -969,22 +977,10 @@ class Transcribe2Engine:
             batch = wins[i: i + (1 if first else T2_BATCH)]  # 첫 창은 혼자 처리해 첫 자막을 빨리
             i += len(batch)
             first = False
-            bad = None
-            if not lang:
-                # 창마다 확실한 미지원 언어인지 (감지 1회 약 0.06초). 그 창부터는 Whisper 로 (앞 창들은 처리)
-                for k, (w0, w1, _) in enumerate(batch):
-                    info = self.detect(pcm, w0, w1)
-                    if info and info["voiced"] >= WINDOW_MIN_VOICED and info["sup"] <= UNSUPPORTED_MAX:
-                        bad = (w0, info)
-                        batch = batch[:k]
-                        break
             todo = [w for w in batch if not (T2_SKIP_SILENT and w[2] < 0.2)]
             cues = [c for c in self.run_batch(pcm, todo, lang, sess, segs) if c["s"] >= a - 0.3] if todo else []
             self.emitted += len(cues)
-            if batch:
-                yield sorted(cues, key=lambda c: c["s"]), batch[-1][1], detected, self.name
-            if bad:
-                raise Fallback(f"{bad[0]:.0f}초부터 지원하지 않는 언어 ({bad[1]['top']} {bad[1]['p']:.2f})")
+            yield sorted(cues, key=lambda c: c["s"]), batch[-1][1], detected, self.name
         yield [], b, detected, self.name
 
     def pin_lang(self, audio):
@@ -994,7 +990,7 @@ class Transcribe2Engine:
         return top if top in T2_LANGS and probs[top] >= 0.9 else None
 
     def run_batch(self, pcm, wins, lang, sess, segs):
-        if self.emitted and T2_FAULT == "exit_after_first":
+        if self.emitted and fault("exit_after_first"):
             log("시험용 워커 종료 (STT_T2_FAULT=exit_after_first)")
             os._exit(3)
         audios = [pcm[int(w0 * SR): int(w1 * SR)] for w0, w1, _ in wins]
@@ -1040,7 +1036,7 @@ class Transcribe2Engine:
     def recognize(self, audios, spans, langs, lang, sess, segs):
         """오디오 조각들을 한 번에 받아쓰고 단어 정렬해 자막으로. spans: 조각마다 영상 시각 (시작, 끝)"""
         try:
-            if self.emitted and T2_FAULT == "oom_after_first":
+            if self.emitted and fault("oom_after_first"):
                 raise torch.cuda.OutOfMemoryError("시험용 메모리 부족 (STT_T2_FAULT=oom_after_first)")
             inputs = self.proc.apply_transcription_request(audios, language=langs).to(self.model.device, dtype=self.model.dtype)
             with torch.inference_mode():
@@ -1060,11 +1056,11 @@ class Transcribe2Engine:
                 audio_chunk_index=inputs["audio_chunk_index"]) if any(dual) else [None] * len(texts)
         except torch.cuda.OutOfMemoryError as e:
             self.release()
-            raise Fallback("GPU 메모리 부족") from e
+            raise T2Error("GPU 메모리 부족") from e
         except RuntimeError as e:
             if "cuda" in str(e).lower():
                 self.release()
-                raise Fallback(f"GPU 오류: {str(e)[:150]}") from e
+                raise T2Error(f"GPU 오류 ({str(e)[:150]})") from e
             raise
         cues = []
         for k, ((w0, w1), text, al, wal, audio) in enumerate(zip(spans, texts, aligned, wordal, audios)):
@@ -1114,7 +1110,8 @@ class Transcribe2Engine:
             if latin:
                 return latin
             probs = self.detector.probs(audio)
-            return max(LATIN_T2, key=lambda k: probs.get(k, 0.0))
+            best = max(LATIN_T2, key=lambda k: probs.get(k, 0.0))
+            return best if probs.get(best, 0.0) >= LATIN_HINT_MIN else ""
         return sl or s
 
 
@@ -1346,11 +1343,12 @@ def run_job(vid, pos, lang, covered=()):
         emit_progress(vid, lang, job)
         try:
             res = run_pass(vid, job, gap[0], gap[1], lang)
-        except Fallback as f:
-            # Transcribe 2 를 쓸 수 없음: 처리한 구간을 알리고 이 작업을 끝냄 (서버가 Whisper 워커로 넘김)
-            log(f"Whisper 로 대체: {f.reason}")
+        except T2Error as f:
+            # Transcribe 2 로 받아쓸 수 없음: 작업을 오류로 끝냄. 처리한 구간은 cues 이벤트(cov)로 서버가 알고 있어
+            # 다시 요청하면 그 구간은 건너뜀
+            log(f.msg)
             jobs.pop(key, None)
-            emit({"ev": "fallback", "videoId": vid, "req": lang, "reason": f.reason, "covered": merge(job["covered"])})
+            emit_status(vid, lang, "error", f.msg)
             return
         if res == "other":
             return
