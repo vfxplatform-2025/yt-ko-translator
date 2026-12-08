@@ -66,7 +66,7 @@ const styleOf = (s) => (Object.hasOwn(STYLES, s) ? s : 'natural');
 
 // 원문이 받아쓰기(유튜브 자동 생성 자막·음성 인식)일 때 붙이는 규칙. 비슷한 소리로 잘못 받아쓴 말이 섞여 있음
 // (예: 일본어 "ベジータ兄さん(니상)" 을 숫자 "ベジータ23(니·산)" 으로 받아씀)
-const ASR_RULE = '- 원문은 자동 받아쓰기라 비슷한 소리의 다른 단어로 잘못 기록됐을 수 있습니다. 앞뒤 대사와 번역할 줄을 함께 보고, 같은 대상이나 용어가 주변에서 명확히 확인되며 발음도 비슷할 때 그 단어로 복원해 번역합니다. 예를 들어 주변 대사에 메탄 감지기와 메탄가스가 나오면 "man-made pocket"은 "methane pocket"으로 해석합니다. 일본어 "ベジータ23"도 호칭을 쓰는 문맥이라면 "ベジータ兄さん"으로 해석합니다. 근거가 약하면 받아쓴 의미를 유지하세요.\n';
+const ASR_RULE = '- 원문은 자동 받아쓰기라 비슷한 소리의 다른 단어로 잘못 기록됐을 수 있습니다. 앞뒤 대사와 번역할 줄을 함께 보고, 같은 대상이나 용어가 주변에서 명확히 확인되며 발음도 비슷할 때 그 단어로 복원해 번역합니다. 예를 들어 주변 대사에 메탄 감지기와 메탄가스가 나오면 "man-made pocket"은 "methane pocket"으로 해석합니다. 일본어 "ベジータ23"도 호칭을 쓰는 문맥이라면 "ベジータ兄さん"으로 해석합니다. 주변 용어가 직접 반복되지 않더라도 대화 장면과 발음상 명백한 동음이의어·발음 오인식은 문맥에 맞는 자연스러운 구어체로 옮기되, 근거가 불확실할 때는 추측으로 삭제하지 말고 원문 의미를 살려 생략 없이 번역하세요.\n';
 
 function correctAsrLines(lines, context, followingContext) {
   const nearbyDialogue = [context, ...lines.map((line) => line.t), followingContext].join('\n');
@@ -94,6 +94,7 @@ function buildPrompt({ title, channel, lines, context, followingContext, sourceL
 규칙:
 - 직역하지 말고, ${tName} 원어민이 실제로 말하는 것처럼 자연스럽게 의역합니다.
 ${asr === true ? ASR_RULE : ''}${styleRule ? `- 말투: ${styleRule} 내용과 의미는 그대로 두고 말투만 바꿉니다. 원문이 이미 ${tName}이어도 그대로 옮기지 말고 이 말투로 바꿔 다시 씁니다.\n` : ''}- 각 줄은 자막 한 줄이므로 짧고 읽기 쉽게 유지합니다. 한 줄이 문장 중간에서 끊겨 있어도 앞뒤 줄의 문맥을 보고 자연스럽게 이어지게 번역합니다.
+- 한 줄 안에 여러 화자나 발화가 이어져 있거나 음성 인식 특성상 앞뒤 일부 어구가 어색하더라도 발화를 임의로 생략하지 말고 줄 안의 모든 발화 내용을 빠짐없이 번역합니다.
 - 고유명사, 브랜드, 기술 용어는 ${tName} 사용자들 사이에서 통용되는 표기를 쓰고, 통용 표기가 없으면 원문을 그대로 둡니다.
 - 입력 줄 수와 출력 줄 수는 반드시 같아야 하며, 각 i 값을 그대로 유지합니다.
 - 설명, 코드블록, 머리말 없이 JSON 배열만 출력합니다. 형식: [{"i":0,"t":"번역문"}, ...]
@@ -453,8 +454,8 @@ function saveTranscript(job) {
   } catch (_) {}
 }
 
-// 예전 Transcribe 2 결과에는 탐색 위치에 걸친 줄이 빠질 수 있음. 다른 엔진의 캐시는 그대로 사용.
-const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.${engine === 'transcribe2' ? 'turns2' : 'turns1'}.json`);
+// 예전 Transcribe 2 결과에는 탐색 경계 누락·무구두점 뭉침이 있을 수 있어 새 버전 키를 사용. 다른 엔진의 캐시는 그대로 사용.
+const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.${engine === 'transcribe2' ? 'turns3' : 'turns1'}.json`);
 
 function loadCached(job, engine) {
   const file = transcriptFile(job.videoId, job.lang, engine);

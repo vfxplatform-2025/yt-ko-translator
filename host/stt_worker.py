@@ -1208,6 +1208,8 @@ def words_to_cues(words, gap=0.8):
     cjk = is_cjk("".join(w.word for w in words))
     max_chars = 34 if cjk else 78
     max_dur = 6.5
+    mid_gap = min(gap, 0.45)
+    mid_chars = 8 if cjk else 20
     cues, cur = [], []
     turn_starts = set()
     turn_punctuation = {}
@@ -1231,8 +1233,16 @@ def words_to_cues(words, gap=0.8):
 
     for i, w in enumerate(words):
         if cur:
-            length = len("".join(x.word for x in cur) + w.word)
-            if i in turn_starts or w.start - cur[-1].end > gap or length > max_chars or (w.end - cur[0].start) > max_dur:
+            cur_text = "".join(x.word for x in cur)
+            length = len(cur_text + w.word)
+            wgap = w.start - cur[-1].end
+            # 문장부호가 빠진 연속 발화에서는 0.45초 이상 중간 쉼에서 대사를 자연스럽게 나눈다.
+            mid_pause = (
+                wgap >= mid_gap
+                and not any(ch in SENT_END for ch in cur_text)
+                and (cur[-1].end - cur[0].start >= 1.5 or len(cur_text.strip()) >= mid_chars)
+            )
+            if i in turn_starts or wgap > gap or mid_pause or length > max_chars or (w.end - cur[0].start) > max_dur:
                 flush(i - 1)
         cur.append(w)
         text = "".join(x.word for x in cur).strip()

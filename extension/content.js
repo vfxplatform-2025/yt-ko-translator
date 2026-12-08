@@ -376,7 +376,7 @@
       s.sttLang = source !== 'auto' ? baseLang(source) : ''; // '' = Whisper 자동 감지
       s.info.engine = s.sttEngine;
       s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진
-      const cacheVersion = s.sttEngine === 'transcribe2' ? '.turns2' : '';
+      const cacheVersion = s.sttEngine === 'transcribe2' ? '.turns3' : '';
       if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}${cacheVersion}`, s.sttLang))) return;
       const r = await requestStt(s, curTime());
       if (st !== s) return;
