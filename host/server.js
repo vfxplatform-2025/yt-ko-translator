@@ -118,9 +118,9 @@ const HOLDER_TTL_MS = 3 * 60 * 1000; // 확장 프로그램은 1분마다 ping
 function releaseIfIdle() {
   if (![...holders.values()].some((h) => h.translator === 'codex')) codex.stop();
   if (holders.size) return;
-  for (const [engine, p] of sttProcs) {
+  for (const engine of [...sttProcs.keys()]) {
     console.log(`[stt:${engine}] 번역이 모두 꺼져 워커를 종료합니다`);
-    try { p.kill(); } catch (_) {}
+    stopWorker(engine);
   }
 }
 
@@ -281,11 +281,15 @@ fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
 // 음성 인식 엔진: 엔진마다 자기 가상환경의 Python 으로 같은 stt_worker.py 를 실행 (STT_ENGINE 으로 구분)
 const venvPython = (dir) => (IS_WIN ? path.join(dir, 'Scripts', 'python.exe') : path.join(dir, 'bin', 'python'));
 const ENGINES = {
-  whisper: path.join(__dirname, '.venv'), // faster-whisper (다국어)
+  transcribe2: path.join(__dirname, 'engines', 'transcribe2', '.venv'), // Cohere Transcribe 2 (14개 언어, 기본)
+  whisper: path.join(__dirname, '.venv'), // faster-whisper (다국어, Transcribe 2 를 못 쓸 때 대체 엔진)
   haas: path.join(__dirname, 'engines', 'Haas-ASR', '.venv'), // Haas-ja (일본어, 그 외 언어는 같은 환경의 Whisper)
   qwen: path.join(__dirname, 'engines', 'qwen', '.venv'), // Qwen3-ASR 1.7B (다국어)
   nemotron: path.join(__dirname, 'engines', 'nemotron', '.venv'), // Nemotron 3.5 ASR Streaming 0.6B (다국어)
 };
+// 확장 프로그램이 엔진을 보내지 않을 때의 기본값. 확장 프로그램 기본값(defaults.js sttEngine)과 같게 유지
+const DEFAULT_ENGINE = 'transcribe2';
+const FALLBACK_ENGINE = 'whisper';
 const engineReady = (engine) => !!ENGINES[engine] && fs.existsSync(venvPython(ENGINES[engine]));
 const readyEngines = () => Object.fromEntries(Object.keys(ENGINES).map((e) => [e, engineReady(e)]));
 
@@ -307,18 +311,42 @@ function cudaLibPaths(venv) {
   return out;
 }
 
-// 받아쓰기 작업: 영상 + 요청 언어('' = 자동 감지) + 엔진 단위
-// jobKey -> { cues:[], seen, state, msg, prog, detected(감지된 언어), used(실제 쓴 엔진), lang, engine, touched }
+// 받아쓰기 작업: 영상 + 요청 언어('' = 자동 감지) + 요청 엔진 단위
+// { videoId, lang, engine(요청 엔진), run(실제로 돌리는 엔진), fallback(대체 사유, 없으면 ''), cues:[], seen,
+//   covered(처리 끝난 구간), from(마지막 요청 위치), state, msg, prog, detected(감지된 언어), used(실제 쓴 엔진), touched }
 const sttJobs = new Map();
 const jobKey = (videoId, lang, engine) => `${videoId}|${lang || ''}|${engine}`;
 const STT_LANG_RE = /^[a-z]{2,3}$/; // 언어 기본 코드 (예: 'en', 'ja', 'zh')
 const sttProcs = new Map(); // engine -> 워커 프로세스
 
+// 겹치거나 맞닿은 구간 합치기 ([[a,b],...])
+function mergeSpans(spans) {
+  const out = [];
+  for (const [a, b] of [...spans].sort((x, y) => x[0] - y[0])) {
+    if (out.length && a <= out[out.length - 1][1] + 0.05) out[out.length - 1][1] = Math.max(out[out.length - 1][1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+// 워커를 일부러 끄는 경우(엔진 전환·유휴·대체): 종료를 장애로 보지 않음
+function stopWorker(engine) {
+  const p = sttProcs.get(engine);
+  if (!p) return Promise.resolve();
+  p.intentional = true;
+  sttProcs.delete(engine);
+  return new Promise((done) => {
+    const timer = setTimeout(done, 8000);
+    p.once('exit', () => { clearTimeout(timer); done(); });
+    try { p.kill(); } catch (_) { clearTimeout(timer); done(); }
+  });
+}
+
 // 엔진 워커 실행. 다른 엔진 워커는 GPU 메모리를 비우려고 종료 (엔진을 바꾸면 이전 작업은 끝남)
 function ensureSttWorker(engine) {
   if (sttProcs.has(engine)) return true;
   if (!engineReady(engine)) return false;
-  for (const [other, p] of sttProcs) if (other !== engine) p.kill();
+  for (const other of [...sttProcs.keys()]) if (other !== engine) stopWorker(other);
   const venv = ENGINES[engine];
   const proc = spawn(venvPython(venv), [path.join(__dirname, 'stt_worker.py')], {
     cwd: __dirname,
@@ -341,84 +369,141 @@ function ensureSttWorker(engine) {
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (!line) continue;
-      try { onSttEvent(JSON.parse(line), engine); } catch (_) {}
+      try { onSttEvent(JSON.parse(line), engine); } catch (e) { console.error(`[stt:${engine}] 이벤트 처리 오류`, e.message); }
     }
   });
   proc.stderr.setEncoding('utf8');
   proc.stderr.on('data', (d) => process.stderr.write(`[stt:${engine}] ${d}`));
+  proc.on('error', (e) => console.error(`[stt:${engine}] 실행 실패`, e.message));
   proc.on('exit', (code) => {
     console.error(`[stt:${engine}] 워커 종료 (code ${code})`);
     if (sttProcs.get(engine) === proc) sttProcs.delete(engine);
     for (const j of sttJobs.values()) {
-      if (j.engine === engine && j.state !== 'done') { j.state = 'error'; j.msg = 'STT 워커가 종료되었습니다'; }
+      if (j.run !== engine || j.state === 'done' || j.state === 'error') continue;
+      // Transcribe 2 워커가 작업 중에 죽으면 (메모리 부족으로 강제 종료 등) Whisper 로 이어서
+      if (!proc.intentional && engine !== FALLBACK_ENGINE) startFallback(j, `워커 종료 (code ${code})`, []);
+      else { j.state = 'error'; j.msg = 'STT 워커가 종료되었습니다'; }
     }
   });
   return true;
 }
 
+// 이벤트가 속한 작업: 같은 영상·요청 언어이고 그 워커 엔진으로 돌고 있는 작업들
+const jobsOf = (ev, engine) => [...sttJobs.values()].filter((j) => j.videoId === ev.videoId && j.lang === (ev.req || '') && j.run === engine);
+
 function onSttEvent(ev, engine) {
-  const job = sttJobs.get(jobKey(ev.videoId, ev.req, engine)); // 워커는 이벤트마다 요청 언어(req)를 붙임
-  if (!job) return;
-  if (ev.used) job.used = ev.used;
-  if (ev.ev === 'cues') {
-    const seen = job.seen;
-    for (const c of ev.cues) {
-      const key = Math.round(c.s * 10);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      job.cues.push(c);
-    }
-    job.detected = ev.lang || job.detected;
-  } else if (ev.ev === 'status') {
-    job.state = ev.state;
-    job.msg = ev.msg;
-    job.prog = typeof ev.prog === 'number' ? ev.prog : null;
-    if (ev.state === 'done') {
-      try {
-        const sorted = [...job.cues].sort((a, b) => a.s - b.s);
-        fs.writeFileSync(transcriptFile(ev.videoId, job.lang, engine), JSON.stringify({ lang: job.detected, used: job.used, cues: sorted }));
-      } catch (_) {}
+  for (const job of jobsOf(ev, engine)) {
+    if (ev.used) job.used = ev.used;
+    if (ev.ev === 'cues') {
+      for (const c of ev.cues) {
+        const key = Math.round(c.s * 10);
+        if (job.seen.has(key)) continue;
+        job.seen.add(key);
+        job.cues.push({ ...c, u: engine }); // u: 이 줄을 받아쓴 엔진 (캐시에 섞인 결과를 남기지 않으려고)
+      }
+      if (Array.isArray(ev.cov)) job.covered = mergeSpans([...job.covered, ev.cov]);
+      job.detected = ev.lang || job.detected;
+    } else if (ev.ev === 'fallback') {
+      startFallback(job, ev.reason || 'Transcribe 2 사용 불가', ev.covered || []);
+    } else if (ev.ev === 'status') {
+      job.state = ev.state;
+      job.msg = job.fallback && ev.state !== 'done' ? `${ev.msg} (Whisper 로 대체: ${job.fallback})` : ev.msg;
+      job.prog = typeof ev.prog === 'number' ? ev.prog : null;
+      if (ev.state === 'done') saveTranscript(job);
     }
   }
+}
+
+// 다 받아쓴 결과를 캐시에 저장. 대체 엔진 결과를 요청 엔진(Transcribe 2) 캐시로 저장하지 않음:
+// 모두 대체 엔진 결과면 그 엔진 캐시로, 섞였으면(도중에 대체) 저장하지 않음 (다음에 Transcribe 2 로 다시)
+function saveTranscript(job) {
+  const engines = new Set(job.cues.map((c) => c.u));
+  const as = !job.fallback ? job.engine : engines.size <= 1 ? job.run : null;
+  if (!as) return console.log(`[stt] ${job.videoId}: 엔진이 섞인 결과라 캐시에 저장하지 않음`);
+  try {
+    const sorted = [...job.cues].sort((a, b) => a.s - b.s);
+    fs.writeFileSync(transcriptFile(job.videoId, job.lang, as), JSON.stringify({ lang: job.detected, used: as, cues: sorted }));
+  } catch (_) {}
+}
+
+// 요청 엔진(Transcribe 2)을 쓸 수 없을 때 Whisper 로 넘김 (요청당 한 번). 지금까지 받은 자막·since 커서는 그대로,
+// 처리 끝난 구간은 빼고 마지막 요청 위치(탐색 위치)부터. 먼저 Transcribe 2 워커를 끝내 GPU 메모리를 비움
+function startFallback(job, reason, covered) {
+  if (job.state === 'done') return;
+  job.covered = mergeSpans([...job.covered, ...covered.filter((s) => Array.isArray(s) && s[1] > s[0])]);
+  if (job.fallback || job.run === FALLBACK_ENGINE || !engineReady(FALLBACK_ENGINE)) {
+    job.state = 'error';
+    job.msg = `음성 인식 실패: ${reason}`;
+    return;
+  }
+  console.log(`[stt] ${job.videoId}: ${job.engine} -> ${FALLBACK_ENGINE} 대체 (${reason}), 처리된 구간 ${JSON.stringify(job.covered)}`);
+  const from = job.run;
+  job.fallback = reason;
+  job.run = FALLBACK_ENGINE;
+  job.used = FALLBACK_ENGINE;
+  job.state = 'loading';
+  job.msg = `Whisper 로 대체 중 (${reason})`;
+  // 아직 받은 자막이 없고 Whisper 캐시가 있으면 그대로 씀
+  if (!job.cues.length && loadCached(job, FALLBACK_ENGINE)) return;
+  stopWorker(from).then(() => {
+    if (job.state === 'done' || job.run !== FALLBACK_ENGINE) return;
+    if (!ensureSttWorker(FALLBACK_ENGINE)) { job.state = 'error'; job.msg = `음성 인식 실패: ${reason} (Whisper 실행 불가)`; return; }
+    sttProcs.get(FALLBACK_ENGINE).stdin.write(JSON.stringify({ cmd: 'start', videoId: job.videoId, from: job.from, lang: job.lang, covered: job.covered }) + '\n');
+  });
 }
 
 // 자막 분리 방식이 바뀌면 단어 시간 정보가 없는 예전 캐시는 다시 받아쓴다.
 const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.turns1.json`);
 
+function loadCached(job, engine) {
+  const file = transcriptFile(job.videoId, job.lang, engine);
+  if (!fs.existsSync(file)) return false;
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(job, { cues: saved.cues, detected: saved.lang, used: saved.used || engine, state: 'done', msg: '캐시', prog: 1 });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 // lang: '' 이면 자동 감지, 아니면 언어 코드(예: 'en', 'ja')로 고정
-function sttStart(videoId, from, lang = '', engine = 'whisper') {
+function sttStart(videoId, from, lang = '', engine = DEFAULT_ENGINE) {
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) throw new Error('bad videoId');
   if (lang && !STT_LANG_RE.test(lang)) throw new Error('bad lang');
   if (!ENGINES[engine]) throw new Error('bad engine');
-  // 이 PC에 없는 엔진이면 Whisper 로 대신 (예: Windows 에는 Whisper 만 설치)
-  if (!engineReady(engine) && engine !== 'whisper' && engineReady('whisper')) engine = 'whisper';
+  // 이 PC에 없는 엔진이면 Whisper 로 대신 (설정은 PC 사이에 동기화되므로). 설정은 바꾸지 않고 이번 요청만
+  let notInstalled = '';
+  if (!engineReady(engine) && engine !== FALLBACK_ENGINE && engineReady(FALLBACK_ENGINE)) {
+    notInstalled = `${engine} 미설치`;
+    engine = FALLBACK_ENGINE;
+  }
   const key = jobKey(videoId, lang, engine);
   let job = sttJobs.get(key);
+  // 도중에 대체된 작업이 끝났으면 다음 요청은 새로 (다시 Transcribe 2 부터)
+  if (job && job.fallback && job.state === 'done') { sttJobs.delete(key); job = null; }
   if (!job) {
-    const file = transcriptFile(videoId, lang, engine);
-    job = { cues: [], seen: new Set(), state: 'queued', msg: '', prog: null, detected: '', used: '', lang, engine, touched: Date.now() };
-    if (fs.existsSync(file)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-        Object.assign(job, { cues: saved.cues, detected: saved.lang, used: saved.used || engine, state: 'done', msg: '캐시', prog: 1 });
-        sttJobs.set(key, job);
-        return job;
-      } catch (_) {}
-    }
+    job = { videoId, lang, engine, run: engine, fallback: '', cues: [], seen: new Set(), covered: [], from: 0,
+      state: 'queued', msg: '', prog: null, detected: '', used: '', touched: Date.now() };
     sttJobs.set(key, job);
     if (sttJobs.size > 8) sttJobs.delete(sttJobs.keys().next().value);
+    if (loadCached(job, engine)) return Object.assign(job, { notInstalled });
   }
+  job.notInstalled = notInstalled;
   job.touched = Date.now();
+  job.from = Number(from) || 0;
   if (job.state === 'done') return job;
-  if (!ensureSttWorker(engine)) {
+  if (!ensureSttWorker(job.run)) {
     job.state = 'error';
-    job.msg = engine === 'whisper'
+    job.msg = job.run === FALLBACK_ENGINE
       ? 'STT 환경이 설치되지 않았습니다 (host/.venv 없음 — setup 스크립트를 실행하세요)'
-      : `음성 인식 엔진(${engine})이 설치되지 않았습니다 — 팝업에서 다른 모델을 고르세요`;
+      : `음성 인식 엔진(${job.run})이 설치되지 않았습니다 — 팝업에서 다른 모델을 고르세요`;
     return job;
   }
   if (job.state === 'error') { job.state = 'queued'; job.msg = ''; }
-  sttProcs.get(engine).stdin.write(JSON.stringify({ cmd: 'start', videoId, from: Number(from) || 0, lang }) + '\n');
+  const msg = { cmd: 'start', videoId, from: job.from, lang };
+  if (job.fallback) msg.covered = job.covered;
+  sttProcs.get(job.run).stdin.write(JSON.stringify(msg) + '\n');
   return job;
 }
 
@@ -456,15 +541,18 @@ const server = http.createServer((req, res) => {
     return send(res, 403, { error: 'forbidden origin' });
   }
   if (req.method === 'GET' && req.url === '/health') {
-    return send(res, 200, { ok: true, stt: engineReady('whisper'), engines: readyEngines(), translators: readyTranslators(), codex: codex.running });
+    return send(res, 200, { ok: true, stt: engineReady(FALLBACK_ENGINE), engines: readyEngines(), defaultEngine: DEFAULT_ENGINE, translators: readyTranslators(), codex: codex.running });
   }
   if (req.method === 'GET' && req.url.startsWith('/stt/poll')) {
     const u = new URL(req.url, 'http://127.0.0.1');
-    const job = sttJobs.get(jobKey(u.searchParams.get('videoId') || '', u.searchParams.get('lang'), u.searchParams.get('engine') || 'whisper'));
+    const job = sttJobs.get(jobKey(u.searchParams.get('videoId') || '', u.searchParams.get('lang'), u.searchParams.get('engine') || DEFAULT_ENGINE));
     if (!job) return send(res, 404, { error: 'no job' });
     const since = Number(u.searchParams.get('since')) || 0;
     job.touched = Date.now();
-    return send(res, 200, { state: job.state, msg: job.msg, prog: job.prog, lang: job.detected, used: job.used, total: job.cues.length, cues: job.cues.slice(since) });
+    // used: 실제 쓴 엔진, fallback: 요청 엔진 대신 Whisper 를 쓴 사유 (팝업 표시용, 이 요청에 한함)
+    return send(res, 200, { state: job.state, msg: job.msg, prog: job.prog, lang: job.detected, used: job.used || job.run,
+      engine: job.engine, fallback: job.fallback || job.notInstalled || '', total: job.cues.length,
+      cues: job.cues.slice(since) });
   }
   if (req.method !== 'POST') return send(res, 404, { error: 'not found' });
   const route = ROUTES[req.url];
@@ -496,8 +584,8 @@ const ROUTES = {
   '/stt/start': {
     limit: 1e5,
     handle: async (b) => {
-      const job = sttStart(String(b.videoId || ''), b.from, String(b.lang || ''), String(b.engine || 'whisper'));
-      return { state: job.state, msg: job.msg, engine: job.engine };
+      const job = sttStart(String(b.videoId || ''), b.from, String(b.lang || ''), String(b.engine || DEFAULT_ENGINE));
+      return { state: job.state, msg: job.msg, engine: job.engine, fallback: job.fallback || job.notInstalled || '' };
     },
   },
   '/translate': {

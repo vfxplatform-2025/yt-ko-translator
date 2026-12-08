@@ -6,16 +6,18 @@
 - `host/server.js` — 로컬 서버 (127.0.0.1:17891). 번역은 codex, 음성 인식은 `stt_worker.py`에 위임
 - `host/codex_session.js` — 번역 버튼이 켜져 있는 동안 띄워 두는 상주 codex(`codex app-server`)
 - `host/stt_worker.py` — `yt-dlp`로 오디오를 받아 음성 인식 엔진(GPU)으로 받아쓰기. 자막이 없는 영상용
-  - 엔진: Whisper(`host/.venv`), Haas-ja(`host/engines/Haas-ASR`), Qwen3-ASR(`host/engines/qwen`),
-    Nemotron(`host/engines/nemotron`) — 엔진마다 자기 가상환경으로 실행
+  - 엔진: Cohere Transcribe 2(기본, `host/engines/transcribe2`), Whisper(`host/.venv`, 대체 엔진), Haas-ja(`host/engines/Haas-ASR`),
+    Qwen3-ASR(`host/engines/qwen`), Nemotron(`host/engines/nemotron`) — 엔진마다 자기 가상환경으로 실행
 - `extension/` — Chrome 확장 프로그램 (MV3)
 
-## Windows에서 사용 (음성 인식은 Whisper 만)
+## Windows에서 사용 (음성 인식은 Transcribe 2 + Whisper)
 1. Node 18+ 와 번역 엔진 하나 이상: ChatGPT 구독이면 `npm install -g @openai/codex` 후 `codex login`, Claude 구독이면 Claude Code 설치 후 `claude` 를 한 번 실행해 로그인
 2. 최초 1회: `host\setup.bat` 실행 — `host\.venv`(Python 3.12)에 yt-dlp, faster-whisper 등을 설치
-   (NVIDIA GPU가 있으면 CUDA 라이브러리까지, 없으면 CPU 모드)
+   (NVIDIA GPU가 있으면 CUDA 라이브러리까지, 없으면 CPU 모드).
+   NVIDIA GPU가 있으면 이어서 Cohere Transcribe 2 를 `host\engines\transcribe2\.venv` 에 설치하고 모델(약 4.3GB)을 내려받아
+   이 GPU에서 받아쓰기·단어 정렬까지 되는지 검증합니다. GPU 메모리가 10GB 미만이거나 설치·검증이 실패하면 그 환경만 지우고 Whisper 로 동작합니다.
 3. 실행: `host\start.bat` (창을 띄워 둠)
-- Haas/Qwen/Nemotron 은 Linux 전용입니다. Linux 에서 고른 모델 설정이 동기화돼 와도 Windows 호스트는 Whisper 로 처리합니다.
+- Haas/Qwen/Nemotron 은 Linux 전용입니다. Linux 에서 고른 모델 설정이 동기화돼 와도 Windows 호스트는 설치된 엔진(없으면 Whisper)으로 처리합니다.
 
 ## 사용
 1. 호스트 실행 (Windows: 위 참고 / Linux: 아래 참고)
@@ -37,6 +39,7 @@
 2. 최초 1회: `cd host && chmod +x setup.sh start.sh && ./setup.sh`
    - `uv`로 `host/.venv`(Python 3.12)를 만들고 yt-dlp, faster-whisper 등을 설치합니다.
    - NVIDIA GPU가 있으면 CUDA 라이브러리까지 설치하고, **없으면 CPU 모드**(모델 `small`, int8)로 동작합니다.
+   - NVIDIA GPU가 있으면 Cohere Transcribe 2 도 `host/engines/transcribe2/.venv` 에 설치·검증합니다 (Windows 와 같음).
 3. 실행: `./start.sh` (터미널을 띄워 둠). 로그인할 때 자동으로 띄우려면 systemd 사용자 서비스로 등록:
    ```ini
    # ~/.config/systemd/user/yt-ko.service
@@ -63,7 +66,7 @@
 ## 동작
 - 유튜브 자막이 있으면 그것을 번역 (STT 없음). 원문 언어를 지정하면 그 언어 자막을 우선 사용
 - 자막이 없거나 받을 수 없으면 오디오를 받아 재생 위치부터 받아쓰기 → 번역 (GPU 기준 21분 영상 약 25초, 첫 자막 수 초)
-- 여러 언어가 섞인 영상(예: 한국어 내레이션 + 일본어 대화): 원문이 자동 감지면 음성 인식이 말소리 덩어리마다 언어를 감지해 각 언어로 받아쓰고, 번역 언어로 된 줄은 그대로 두고 나머지만 번역. 제목은 번역 언어인데 자막이 다른 언어 자동 자막뿐이면 섞인 영상으로 보고 음성 인식을 자동으로 사용 (자동 자막은 한 언어로만 받아써서 섞인 부분이 깨짐)
+- 여러 언어가 섞인 영상(예: 한국어 내레이션 + 일본어 대화): 원문이 자동 감지면 각 언어로 받아쓰고(Transcribe 2 는 모델이 직접, Whisper 는 말소리 덩어리마다 언어를 감지), 번역 언어로 된 줄은 그대로 두고 나머지만 번역. 제목은 번역 언어인데 자막이 다른 언어 자동 자막뿐이면 섞인 영상으로 보고 음성 인식을 자동으로 사용 (자동 자막은 한 언어로만 받아써서 섞인 부분이 깨짐)
 - 재생 위치 바로 앞은 3줄씩 먼저 보내 첫 자막을 빨리 띄우고(약 2.5~3초), 가까운 구간은 작은 묶음, 먼 구간은 큰 묶음으로 번역.
   시간을 건너뛴 직후의 번역은 동시 요청 한도가 차 있어도 우선 처리. 재생 위치보다 약 12분 앞까지만 번역 (구독 한도 절약)
 - 번역 버튼이 켜져 있는 동안 codex를 상주시켜 요청마다 프로세스를 띄우는 비용을 줄임. 꺼지면(버튼/영상 끝/이동) codex도 종료,
@@ -88,14 +91,24 @@
 - 말투를 바꾸면 재생 위치부터 새 말투로 다시 번역하고, 그동안은 기존 번역을 그대로 보여 줍니다. 번역 캐시는 말투별이라 써 본 말투로 돌아가면 바로 나옵니다.
 - 말투를 고르면 원문이 이미 번역 언어(예: 한국어 영상)여도 그 말투로 바꿔 줍니다. "기본"이면 같은 언어 영상은 그대로 둡니다.
 
-## 음성 인식 모델 (팝업에서 선택, 기본 Whisper)
+## 음성 인식 모델 (팝업에서 선택, 기본 Cohere Transcribe 2)
 | 모델 | 언어 | 특징 |
 |---|---|---|
+| Cohere Transcribe 2 (2B) | 14개 언어 (ar de el en es fr it ja ko nl pl pt vi zh) | 기본. NVIDIA GPU 필요. Whisper 보다 몇 배 빠르고 탐색 후 첫 줄이 빠름 |
 | Haas-ja v1.0 | 일본어 | 일본어 전용. 일본어가 아니면(자동 감지) 같은 환경의 Whisper 로 처리 |
 | Qwen3-ASR 1.7B | 다국어 | 언어 자동 감지 내장, ForcedAligner 로 단어 단위 시간 |
 | Whisper large-v3 | 다국어 | 기본 환경(`setup.sh`)만으로 사용 가능 |
 | Nemotron 3.5 ASR Streaming 0.6B | 다국어 40개 로케일 | 작고 빠름. NeMo 최신판(main) 필요 |
 - 일본어 애니메이션 한 구간 비교에서는 Whisper ≥ Haas > Qwen ≈ Nemotron 이었습니다 (배경음악이 큰 영상은 영상마다 다를 수 있음).
+- Transcribe 2 를 쓸 수 없으면 그 요청만 Whisper 로 대신 처리하고, 팝업 "현재 영상"에 실제 쓴 엔진과 이유를 표시합니다
+  (미설치, GPU 없음, GPU 메모리 10GB 미만, 모델 로드 실패, GPU 메모리 부족, 워커 종료, 지원하지 않는 언어로 감지됨, 언어 감지에 쓸 말소리 부족).
+  받아쓰기 도중에 넘어가면 이미 나온 줄은 그대로 두고 남은 구간만 Whisper 가 이어서 처리합니다. 설정은 바뀌지 않아 다음 영상은 다시 Transcribe 2 로 시작합니다.
+- 언어 자동 감지일 때는 영상 앞부분 말소리로 언어를 감지해(whisper-small) 지원 언어 확률 합이 0.8 미만이면 처음부터 Whisper 를 씁니다.
+  원문 언어를 지정하면 감지를 건너뛰고, 지원하지 않는 언어를 지정하면 Whisper 를 씁니다.
+- CPU 만 있는 PC 는 Transcribe 2 를 설치하지 않으며 예전처럼 Whisper(small)로 동작합니다.
+- 업데이트 시: 팝업에서 음성 인식 모델을 한 번도 바꾸지 않았다면 Transcribe 2 가 기본이 됩니다. 저장된 값이 `whisper` 이면
+  (직접 고른 것과 구분할 수 없어) 그대로 Whisper 를 씁니다 — 팝업에서 Transcribe 2 로 바꾸면 됩니다.
+  예전 팝업은 저장된 엔진이 설치돼 있지 않을 때만 Whisper 를 저장했습니다. 이제 팝업은 미설치 엔진을 Whisper 로 바꿔 저장하지 않습니다.
 - Haas/Qwen 은 처음 쓸 때 모델을 내려받고 올리는 데 20초~3분 걸리고, 이후에는 빠릅니다.
 - 받아쓰기 캐시는 `host/cache/transcripts/<영상>.<엔진>.<언어|auto>.json`.
 
@@ -104,6 +117,10 @@
 - `CODEX_EFFORT` 추론 강도 (기본 low. 속도를 우선하면 none — 약 20% 빠르지만 품질이 조금 떨어질 수 있음)
 - `WHISPER_MODEL` GPU용 음성 인식 모델 (기본 large-v3, 더 빠르게는 large-v3-turbo), `WHISPER_CPU_MODEL` CPU용 (기본 small)
 - `HAAS_MODEL`, `QWEN_MODEL`, `QWEN_ALIGNER` 다른 체크포인트를 쓸 때
+- Transcribe 2: `T2_MODEL` (기본 `CohereLabs/cohere-transcribe-2.0`, `CohereLabs/cohere-transcribe-2.0-nano` 는 실험용),
+  `T2_MIN_VRAM` 이 GB 미만 GPU 는 Whisper 사용 (기본 10, 2B 는 16GB 에서만 검증), `T2_SKIP_SILENT=1` 말소리가 감지되지 않은 30초 창은 건너뜀,
+  `T2_BATCH` 한 번에 받아쓰는 30초 창 수 (기본 4, GPU 메모리가 부족하면 1~2), `T2_ROUTE_MIN` 지원 언어 확률 기준 (기본 0.8),
+  `T2_LANG_MODE=pin` 30초 창마다 한 언어가 확실하면(0.9 이상) 그 언어를 지정 (기본 auto: 모델이 언어 판단)
 - `CODEX_BIN` codex 실행 파일 경로 (PATH에 없을 때)
 - `MAX_CONCURRENT` 동시 번역 수 (기본 3)
 

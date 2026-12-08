@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Linux(Rocky 9 등) 최초 설치 스크립트. 시스템 패키지는 설치하지 않고 필요한 명령만 안내합니다.
 # 하는 일: uv 설치(사용자 영역) -> host/.venv 생성(Python 3.12) -> yt-dlp, faster-whisper 등 설치
+#          -> NVIDIA GPU 가 있으면 기본 음성 인식 Cohere Transcribe 2 (host/engines/transcribe2/.venv, 별도 환경)
+# Transcribe 2 설치·검증에 실패해도 Whisper 는 그대로 설치·동작합니다 (호스트가 Whisper 로 대신 받아씀).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -44,7 +46,9 @@ echo "[OK] $(uv --version)"
 echo "== 3) 가상환경 + 패키지 설치 (host/.venv) =="
 uv venv --python 3.12 .venv
 PKGS=("yt-dlp[default]" faster-whisper "av>=14,<17" imageio-ffmpeg)
+have_gpu=0
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+  have_gpu=1
   echo "NVIDIA GPU 감지 -> CUDA 라이브러리도 설치합니다 (용량이 큽니다, 약 1.2GB)"
   PKGS+=(nvidia-cublas-cu12 nvidia-cudnn-cu12)
 else
@@ -58,5 +62,23 @@ import ctranslate2, yt_dlp
 print("yt-dlp", yt_dlp.version.__version__)
 print("CUDA 장치 수:", ctranslate2.get_cuda_device_count())
 PY
+
+echo "== 5) Cohere Transcribe 2 (기본 음성 인식, NVIDIA GPU 전용, 약 7GB + 모델 4.3GB) =="
+if [ "$have_gpu" = "0" ]; then
+  echo "GPU 없음 -> Transcribe 2 는 설치하지 않습니다. 음성 인식은 Whisper small(CPU)로 동작합니다."
+else
+  # torch CUDA 빌드: 기본 cu128 (드라이버 570 이상, RTX 50 포함 sm_75~sm_120 검증).
+  # 드라이버만 보고 다른 빌드로 바꾸지 않음. 필요하면 T2_TORCH_CUDA 로 직접 지정 (그 빌드로도 아래 검증을 통과해야 사용)
+  T2_TORCH_CUDA="${T2_TORCH_CUDA:-cu128}"
+  T2PY=engines/transcribe2/.venv/bin/python
+  if uv venv --allow-existing --python 3.12 engines/transcribe2/.venv &&
+     uv pip install --python "$T2PY" --index-url "https://download.pytorch.org/whl/$T2_TORCH_CUDA"        --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match        "torch==2.11.0+$T2_TORCH_CUDA" "torchaudio==2.11.0+$T2_TORCH_CUDA" -r requirements-transcribe2.txt &&
+     "$T2PY" check_transcribe2.py --model; then   # 이 GPU 에서 받아쓰기+단어 정렬까지 확인 (모델도 이때 내려받음)
+    echo "[OK] Transcribe 2"
+  else
+    echo "[경고] Transcribe 2 설치 또는 검증에 실패해 지웁니다. 음성 인식은 Whisper 로 동작합니다."
+    rm -rf engines/transcribe2/.venv
+  fi
+fi
 echo
 echo "완료. 번역 엔진 로그인(codex login 또는 claude)을 확인한 뒤 ./start.sh 로 호스트를 실행하세요."

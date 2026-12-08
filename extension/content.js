@@ -125,6 +125,9 @@
   };
   const curTime = () => getVideo()?.currentTime ?? 0;
   const keyOf = (c) => Math.round(c.s * 10);
+  // 번역 캐시 키: 요청 엔진이 아닌 엔진(Whisper 대체)이 받아쓴 줄은 엔진 이름을 붙여, 다음에 요청 엔진으로 받아쓴
+  // 같은 시각의 다른 줄에 이전 번역이 붙지 않게 함
+  const tkeyOf = (s, c) => (c.u && c.u !== s.srcEngine && s.mode === 'stt' ? `${c.u}:` : '') + keyOf(c);
 
   function ensureOverlay() {
     const player = getPlayerEl();
@@ -222,12 +225,12 @@
       const k = keyOf(c);
       if (s.keys.has(k) || !c.o) continue;
       s.keys.add(k);
-      const cue = { s: c.s, e: c.e, o: c.o, l: c.l || '', t: null, state: 0, tries: 0 };
+      const cue = { s: c.s, e: c.e, o: c.o, l: c.l || '', u: c.u || '', t: null, state: 0, tries: 0 };
       if (TAG_ONLY.test(c.o)) {
         setDone(cue, '♪');
         cue.tag = true;
       } else if (passLine(s, cue)) setDone(cue, c.o);
-      else if (s.tcache[k]) setDone(cue, s.tcache[k]);
+      else if (s.tcache[tkeyOf(s, cue)]) setDone(cue, s.tcache[tkeyOf(s, cue)]);
       else if (s.carry?.has(k)) cue.old = s.carry.get(k); // 새 번역이 올 때까지 보여줄 이전 번역
       s.cues.push(cue);
       added++;
@@ -307,7 +310,7 @@
       videoId, source, target, translator: settings.translator || 'codex', style, restyle: style !== 'natural', carry,
       cues: [], keys: new Set(), tcache: {}, running: 0, timers: [], dead: false,
       title: '', channel: '', lastTime: 0, mode: 'captions', srcKey: '', srcLang: '', asr: false, // asr: 원문이 받아쓰기(자동 생성 자막·음성 인식)
-      sttLang: '', sttEngine: settings.sttEngine || 'whisper', sttSince: 0, sttDone: false, sttMsg: '', sttState: '', sttProg: null, sttPolling: false, lastSeekStart: 0,
+      sttLang: '', sttEngine: settings.sttEngine || YTKO_DEFAULTS.sttEngine, sttSince: 0, sttDone: false, sttMsg: '', sttState: '', sttProg: null, sttPolling: false, lastSeekStart: 0,
       fatal: '', hostErr: '', blockedUntil: 0,
       stats: { sent: 0, lastErr: '' },
       // 팝업에 보여줄 정보
@@ -368,11 +371,15 @@
       s.asr = true;
       s.sttLang = source !== 'auto' ? baseLang(source) : ''; // '' = Whisper 자동 감지
       s.info.engine = s.sttEngine;
+      s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진 (호스트가 다른 엔진으로 대체해도 그대로)
       if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}`, s.sttLang))) return;
       const r = await requestStt(s, curTime());
       if (st !== s) return;
-      // 고른 엔진이 이 PC에 설치되지 않았으면 호스트가 Whisper 로 대신함 (설정은 PC 사이에 동기화되므로)
+      // 고른 엔진이 이 PC에 설치되지 않았으면 호스트가 Whisper 로 대신함 (설정은 PC 사이에 동기화되므로).
+      // 이번 요청에만 적용하고 설정(sttEngine)에는 다시 쓰지 않음
+      s.info.requested = s.sttEngine;
       if (r.ok && r.engine && r.engine !== s.sttEngine) s.sttEngine = s.info.engine = r.engine;
+      if (r.ok) s.info.fallback = r.fallback || '';
       if (!r.ok) {
         s.fatal = r.unreachable ? HOST_DOWN : `음성 인식 오류: ${r.error}`;
         showStatus(s.fatal, true);
@@ -434,6 +441,7 @@
         s.sttState = r.state;
         s.sttProg = typeof r.prog === 'number' ? r.prog : null;
         if (r.used) s.info.used = r.used;
+        if (typeof r.fallback === 'string' && r.fallback) s.info.fallback = r.fallback; // 실행 중 Whisper 로 대체된 사유
         if (r.lang) {
           s.info.detected = r.lang;
           if (!s.srcLang) {
@@ -566,7 +574,7 @@
         const c = batch[l.i];
         if (c && l.t) {
           setDone(c, l.t);
-          if (!s.asr || res.asrContextVersion === 4) s.tcache[keyOf(c)] = l.t;
+          if (!s.asr || res.asrContextVersion === 4) s.tcache[tkeyOf(s, c)] = l.t;
           got.add(l.i);
         }
       }

@@ -6,7 +6,8 @@ globalThis.YTKO_DEFAULTS = Object.freeze({
   showOriginal: false,
   sttEnabled: true,
   preferStt: false,
-  sttEngine: 'whisper',
+  // 저장된 값이 없을 때만 쓰임 (예전에 고른·저장된 Whisper 등은 그대로). 호스트 server.js DEFAULT_ENGINE 과 같게
+  sttEngine: 'transcribe2',
   translator: 'codex',
   style: 'natural',
   sourceLang: 'auto',

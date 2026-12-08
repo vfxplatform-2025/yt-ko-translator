@@ -1,0 +1,17 @@
+# Cohere Transcribe 2 환경 (host/engines/transcribe2/.venv, Python 3.12). setup.bat / setup.sh 가 설치.
+# torch / torchaudio 는 setup 이 CUDA 빌드 색인에서 같은 명령으로 함께 고정 설치 (기본 2.11.0+cu128).
+# transformers 는 Transcribe 2 코드가 정식 릴리스 전이라 검증한 main 커밋으로 고정 (git 없이 받도록 압축 파일 주소)
+transformers @ https://github.com/huggingface/transformers/archive/eb51461bd0f9510663fb2e7a0bc73dbd29222d7e.zip
+accelerate==1.16.0
+huggingface-hub==2.6.0
+tokenizers==0.23.3
+safetensors==0.8.0
+soundfile==0.14.0
+# 언어 감지(whisper-small)·말소리 감지(Silero VAD)·오디오 해독은 Whisper 와 같은 코드를 씀
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+av>=14,<17
+yt-dlp[default]
+imageio-ffmpeg
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

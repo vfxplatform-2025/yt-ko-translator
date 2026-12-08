@@ -1,15 +1,19 @@
 """STT 워커: yt-dlp로 오디오를 받고 음성 인식 엔진으로 받아쓰기를 하며, 결과 자막(cue)을 조금씩 stdout(JSON lines)으로 내보냅니다.
-node server.js가 엔진마다 그 엔진의 가상환경 Python으로 실행합니다 (환경변수 STT_ENGINE = whisper | haas | qwen).
+node server.js가 엔진마다 그 엔진의 가상환경 Python으로 실행합니다 (환경변수 STT_ENGINE = transcribe2 | whisper | haas | qwen | nemotron).
 모델은 처음 요청 때 한 번만 로드해 계속 유지합니다.
+  transcribe2: Cohere Transcribe 2 (2B, 14개 언어, 기본). 지원하지 않는 언어·GPU 없음·로드 실패·GPU 메모리 부족이면
+           fallback 이벤트를 내고 멈추며, 서버가 Whisper 워커로 넘겨 이어서 처리
   whisper: faster-whisper (다국어)
   haas   : Haas-ja (일본어 전용). 일본어가 아니면 같은 환경의 Whisper 로 처리, 언어 자동이면 Whisper 로 먼저 감지
   qwen   : Qwen3-ASR 1.7B + Qwen3-ForcedAligner (다국어, 단어 단위 시간)
   nemotron: NVIDIA Nemotron 3.5 ASR Streaming 0.6B (다국어 40개 로케일, NeMo 최신판)
 
-stdin : {"cmd":"start","videoId":"...","from":123.4,"lang":""}   (같은 영상·같은 언어면 탐색 요청으로 처리: 해당 위치부터 우선 처리)
-        lang: "" 이면 자동 감지, "en"/"ja" 등이면 그 언어로 고정.
+stdin : {"cmd":"start","videoId":"...","from":123.4,"lang":"","covered":[[a,b],..]}   (같은 영상·같은 언어면 탐색 요청으로 처리: 해당 위치부터 우선 처리)
+        lang: "" 이면 자동 감지, "en"/"ja" 등이면 그 언어로 고정. covered: 이미 다른 엔진이 처리한 구간 (건너뜀)
 stdout: {"ev":"status","videoId":..,"req":"<요청 언어>","state":"downloading|loading|transcribing|done|error","msg":"..","prog":0~1}
-        {"ev":"cues","videoId":..,"req":"<요청 언어>","cues":[{"s":..,"e":..,"o":"..","l":"<그 줄의 언어, Whisper 만>"}],"lang":"<감지된 언어>","used":"<실제 쓴 엔진>"}
+        {"ev":"cues","videoId":..,"req":"<요청 언어>","cues":[{"s":..,"e":..,"o":"..","l":"<그 줄의 언어, Whisper 만>"}],"lang":"<감지된 언어>","used":"<실제 쓴 엔진>","cov":[a,b]}
+          cov: 이번에 처리를 마친 구간 (대체 엔진에 넘길 때 다시 처리하지 않도록)
+        {"ev":"fallback","videoId":..,"req":..,"reason":"..","covered":[[a,b],..]}   (transcribe2 만: Whisper 로 넘겨 달라는 요청)
         작업은 (videoId, 요청 언어) 단위이며, 모든 이벤트에 요청 언어가 "req"로 붙습니다.
 """
 import glob
@@ -66,6 +70,10 @@ elif ENGINE == "qwen":
 elif ENGINE == "nemotron":
     import nemo.collections.asr as nemo_asr  # noqa: E402
     from nemo.collections.asr.models.rnnt_bpe_models_prompt import RNNTPromptTranscribeConfig  # noqa: E402
+elif ENGINE == "transcribe2":
+    import torch  # noqa: E402
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor  # noqa: E402
+    import torchaudio.functional  # noqa: E402,F401  (단어 시간 정렬에 필요. 메인 스레드에서 미리 로드)
 
 
 SR = 16000
@@ -96,7 +104,7 @@ def log(*a):
 # ---------------- 엔진 ----------------
 # 엔진.transcribe(pcm, a, b, lang) 는 [a,b) 구간을 받아쓰며 (cues, 처리 끝 시각, 감지 언어, 쓴 엔진) 을 조금씩 내놓는다.
 class W:  # 단어 하나 (words_to_cues 입력)
-    __slots__ = ("word", "start", "end")
+    __slots__ = ("word", "start", "end", "at")
 
     def __init__(self, word, start, end):
         self.word, self.start, self.end = word, start, end
@@ -127,14 +135,19 @@ HALLUCINATIONS = {_norm(s) for s in (
 HALLUCINATION_PARTS = [_norm(s) for s in ("자막 제공", "자막이 도움", "구독과 좋아요", "기상캐스터", "촬영기자", "ご視聴")]
 
 
-def is_hallucination(cue):
-    """지어낸 줄: 대표 문장·구절이 들어 있거나, 말할 수 없을 만큼 짧은 시간에 긴 글이 있거나
+def implausible(cue):
+    """모델과 상관없이 말이 될 수 없는 줄: 말할 수 없을 만큼 짧은 시간에 긴 글이 있거나
     (예: 0.1초에 "영상편집 및 자막 제공 및 광고를 포함하고 있습니다"), 노래·음악 구간에서 글자 한두 개를
     몇 초씩 늘인 줄 (예: "予" 가 8초)"""
     t = _norm(cue["o"])
     dur = cue["e"] - cue["s"]
-    return (t in HALLUCINATIONS or any(p in t for p in HALLUCINATION_PARTS)
-            or (len(t) >= 8 and len(t) > dur * 30) or (dur > 2.5 and len(t) < dur * 0.8))
+    return (len(t) >= 8 and len(t) > dur * 30) or (dur > 2.5 and len(t) < dur * 0.8)
+
+
+def is_hallucination(cue):
+    """Whisper 가 지어내는 줄: 대표 문장·구절이 들어 있거나 말이 될 수 없는 줄"""
+    t = _norm(cue["o"])
+    return t in HALLUCINATIONS or any(p in t for p in HALLUCINATION_PARTS) or implausible(cue)
 
 
 def script_lang(text):
@@ -627,8 +640,487 @@ class NemotronEngine(ChunkEngine):
         return out
 
 
+# ---------------- Cohere Transcribe 2 ----------------
+# Whisper 전용 보정(시작 문장·20초 조각·빈 곳 다시 받아쓰기·언어별 구간 나누기 등)은 쓰지 않고 새로 시작.
+# 실측에서 같은 증상이 나올 때만 하나씩 추가할 것.
+T2_LANGS = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
+LATIN_T2 = {"de", "en", "es", "fr", "it", "nl", "pl", "pt", "vi"}
+T2_MODEL = os.environ.get("T2_MODEL", "CohereLabs/cohere-transcribe-2.0")  # Nano(...-2.0-nano)는 실험용
+# 검증한 모델 판(revision). 다른 모델을 고르면 T2_REVISION 으로 지정 (비우면 최신)
+T2_REVISIONS = {
+    "CohereLabs/cohere-transcribe-2.0": "48365bd792a8542f8a833ee468c261106a9dc80d",
+    "CohereLabs/cohere-transcribe-2.0-nano": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
+}
+T2_REVISION = os.environ.get("T2_REVISION", T2_REVISIONS.get(T2_MODEL, "")) or None
+# 2B 는 16GB GPU 에서만 검증. GPU 전체 메모리가 이 값(GB) 미만이면 Whisper 로 (검증 범위 밖). 0 이면 끔
+T2_MIN_VRAM = float(os.environ.get("T2_MIN_VRAM", "10"))
+T2_WINDOW = float(os.environ.get("T2_WINDOW", "30"))  # 한 번에 넣는 창 길이(초). 모델 자동 분할(35초)보다 짧게
+T2_BATCH = int(os.environ.get("T2_BATCH", "4"))  # 첫 창 뒤로 한 번에 처리할 창 수
+T2_INPUT = os.environ.get("T2_INPUT", "windows")  # windows: 쉼에서 끊은 연속 창 / vad: 말소리 구간만
+# 1 이면 말소리(VAD)가 거의 없는 창은 건너뜀. 기본 0: 실측에서 VAD 가 놓친 노래·짧은 감탄을 받아쓰고 음악 구간 환각은 없었음
+T2_SKIP_SILENT = os.environ.get("T2_SKIP_SILENT", "0") == "1"
+T2_LANG_MODE = os.environ.get("T2_LANG_MODE", "auto")  # 언어 자동일 때 auto: 모델 자동 / pin: 창마다 확실하면 언어 지정
+T2_FAULT = os.environ.get("STT_T2_FAULT", "")  # 대체 경로 시험용: nogpu | load | oom_after_first | exit_after_first
+# 언어 라우팅 기준 (whisper-small 언어 확률, 분모는 전체 언어)
+ROUTE_MIN = float(os.environ.get("T2_ROUTE_MIN", "0.8"))  # 세션 시작: 지원 언어 확률 합이 이 이상이면 Transcribe 2
+UNSUPPORTED_MAX = 0.2  # 진행 중(탐색·다음 구간): 지원 언어 합이 이 이하면 확실한 미지원 언어로 보고 Whisper 로
+DETECT_MIN_VOICED = 4.0  # 감지에 필요한 최소 말소리(초). 모자라면 Whisper
+DETECT_LOOKAHEAD = 300.0  # 감지용 말소리를 찾는 범위(초). 오디오는 이미 받아 두었으므로 기다리지 않음
+DETECT_SAMPLE = 30.0
+REGION_MIN_VOICED = 12.0  # 탐색 위치가 미지원 언어인지 판단에 필요한 말소리(초)
+WINDOW_MIN_VOICED = 6.0  # 창 하나가 미지원 언어인지 판단에 필요한 말소리(초)
+T2_REFILL = os.environ.get("T2_REFILL", "1") == "1"  # 언어 자동일 때 빠진 말소리를 그 구간 언어로 다시 받아씀
+REFILL_MIN = 1.2  # 다시 받아쓸 빠진 말소리의 최소 길이(초)
+MAX_TOKEN_SEC = 8.0  # 정렬된 한 단어(토큰)가 이보다 길면 정렬 실패로 보고 구간 시각으로 대신
+
+
+class Fallback(Exception):
+    """Transcribe 2 를 쓸 수 없어 Whisper 로 넘겨야 함 (사유는 팝업에 표시)"""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class LangDetector:
+    """라우팅용 언어 감지: whisper-small (GPU 약 0.06초, CPU 약 0.85초 / 30초 말소리)"""
+
+    def __init__(self):
+        self.model = None
+
+    def probs(self, audio):
+        if self.model is None:
+            import ctranslate2
+
+            cuda = ctranslate2.get_cuda_device_count() > 0
+            self.model = WhisperModel(os.environ.get("T2_DETECT_MODEL", "small"), device="cuda" if cuda else "cpu",
+                                      compute_type="float16" if cuda else "int8")
+        _lang, _prob, all_probs = self.model.detect_language(audio, vad_filter=False, language_detection_segments=1)
+        return dict(all_probs)
+
+
+def voiced_sample(pcm, a, b, take=DETECT_SAMPLE):
+    """[a,b) 의 말소리만 이어 붙인 오디오 (최대 take 초)와 그 길이"""
+    parts, total = [], 0.0
+    for s0, s1 in speech_segments(pcm, a, b):
+        d = min(s1 - s0, take - total)
+        parts.append(pcm[int(s0 * SR): int((s0 + d) * SR)])
+        total += d
+        if total >= take:
+            break
+    return (numpy.concatenate(parts) if parts else None), total
+
+
+def text_script_lang(text):
+    """글자 종류로 알 수 있는 언어 (ja/ko/zh/ar/el/latin), 모르면 ''"""
+    sl = script_lang(text)
+    if sl:
+        return sl
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return ""
+    n = len(letters)
+    if sum(0x4E00 <= ord(ch) <= 0x9FFF for ch in letters) * 2 >= n:
+        return "han"
+    if sum(0x0600 <= ord(ch) <= 0x06FF for ch in letters) * 2 >= n:
+        return "ar"
+    if sum(0x0370 <= ord(ch) <= 0x03FF for ch in letters) * 2 >= n:
+        return "el"
+    if sum(ch.isascii() or 0xC0 <= ord(ch) <= 0x24F or 0x1E00 <= ord(ch) <= 0x1EFF for ch in letters) * 2 >= n:
+        return "latin"
+    return ""
+
+
+def align_lang(text, lang):
+    """정렬 언어: 가나·한자가 섞이면 토큰 단위(ja/zh). 'ko' 로 정렬하면 섞인 일본어가 20초짜리 한 단어로 뭉침"""
+    if any(0x3040 <= ord(ch) <= 0x30FF for ch in text):
+        return "ja"
+    if any(0x4E00 <= ord(ch) <= 0x9FFF for ch in text):
+        return "zh"
+    return lang
+
+
+def has_latin_words(text):
+    """라틴 문자 단어가 3개 이상 (가나·한자와 섞인 창이면 영어 부분은 단어 단위로 따로 정렬)"""
+    return len(re.findall(r"[A-Za-z\u00C0-\u024F]{2,}", text)) >= 3
+
+
+def is_latin_word(w):
+    return bool(re.search(r"[A-Za-zÀ-ɏ]", w.word)) and not any(
+        0x3040 <= ord(ch) <= 0x30FF or 0x4E00 <= ord(ch) <= 0x9FFF or 0xAC00 <= ord(ch) <= 0xD7A3 for ch in w.word)
+
+
+def merge_alignments(cjk_words, word_words):
+    """토큰 단위 정렬(가나·한자용)과 단어 단위 정렬(라틴 문자용)을 글 위치 순서로 합침: 라틴 문자 단어는 단어 단위
+    정렬에서, 나머지는 토큰 단위 정렬에서 가져옴 (토큰 단위로 영어를 정렬하면 "Th" / "at" 처럼 쪼개지고 시각이 어긋남)"""
+    latin = [w for w in word_words if is_latin_word(w)]
+    spans = [(w.at, w.at + len(w.word.strip())) for w in latin]
+    # 단어 단위 정렬에서 라틴 문자 단어로 나오지 않은 곳(예: "こうやって。That" 처럼 붙은 단어)은 토큰 단위 그대로
+    out = latin + [w for w in cjk_words if not any(a <= w.at < b for a, b in spans)]
+    out.sort(key=lambda w: (w.at, w.start))
+    # 합치면서 겹친 시각은 앞 단어 끝으로 맞춤 (순서 역전 방지)
+    for a, b in zip(out, out[1:]):
+        if b.start < a.start:
+            b.start = a.start
+        if b.end < b.start:
+            b.end = b.start
+    return out
+
+
+def restore_words(text, chunks, off):
+    """정렬 결과(chunks)에는 문장부호·띄어쓰기가 빠지고 정렬 못 한 말(unaligned_words)도 없으므로, 받아쓴 글에서
+    정렬 단어를 차례로 찾아 그 사이 글을 되살림: 사이 글(문장부호·정렬 못 한 말)은 앞 단어에 붙이고(시간은 그대로),
+    띄어쓰기는 다음 단어 앞에. 찾지 못한 단어는 그대로 씀"""
+    words, pos = [], 0
+    for ch in chunks:
+        t = ch["text"]
+        s, e = ch["timestamp"]
+        i = text.find(t, pos)
+        if i < 0:
+            w = W(("" if is_cjk(t) else " ") + t, off + float(s), off + float(e))
+            w.at = pos
+            words.append(w)
+            continue
+        between = text[pos:i]
+        prefix = ""
+        if between:
+            core = between.strip()
+            if words:
+                if core:
+                    words[-1].word += (" " if between[0].isspace() else "") + core
+                prefix = " " if between[-1].isspace() else ""
+            else:
+                prefix = between
+        w = W(prefix + t, off + float(s), off + float(e))
+        w.at = i  # 받아쓴 글에서 이 단어의 위치 (두 가지 정렬을 합칠 때)
+        words.append(w)
+        pos = i + len(t)
+    tail = text[pos:].strip()
+    if tail and words:
+        words[-1].word += (" " if text[pos:pos + 1].isspace() else "") + tail
+    return words
+
+
+REPEAT_RE = re.compile(r"(.{1,4}?)\1{4,}")
+
+
+def collapse_repeats(text):
+    """같은 짧은 말(1~4글자)이 5번 넘게 이어지면 3번으로 줄임. 실측: 비명 구간을 "あっあっあっ…" 로 수십 초
+    되풀이해 받아씀 (hyEiwjiy5DA 668~694초)"""
+    return REPEAT_RE.sub(lambda m: m.group(1) * 3, text)
+
+
+def script_runs(words):
+    """글자 종류(한글 / 가나·한자 / 그 외)가 바뀌는 곳에서 단어 목록을 나눔. 언어 자동이면 한 창에 여러 언어가
+    섞여 나오므로 (예: "…시작하는데。あの、お姉さん。") 한 줄에 두 언어가 붙지 않게"""
+    def kind(w):
+        letters = [ch for ch in w.word if ch.isalpha()]
+        if not letters:
+            return None
+        if any(0xAC00 <= ord(ch) <= 0xD7A3 for ch in letters):
+            return "hangul"
+        if any(0x3040 <= ord(ch) <= 0x30FF or 0x4E00 <= ord(ch) <= 0x9FFF for ch in letters):
+            return "cjk"
+        return "other"
+    runs, cur = [], None
+    for w in words:
+        k = kind(w)
+        if runs and (k is None or k == cur):
+            runs[-1].append(w)
+        else:
+            runs.append([w])
+            cur = k if k is not None else cur
+    return runs
+
+
+def spread_words(text, segs, w0, w1):
+    """정렬에 실패한 창: 받아쓴 글을 문장 단위로 나눠 창 안 말소리 구간에 글자 수 비율로 나눠 놓음"""
+    inside = [s for s in segs if s[1] > w0 and s[0] < w1]
+    s0 = max(w0, inside[0][0]) if inside else w0
+    s1 = min(w1, inside[-1][1]) if inside else w1
+    sents = [x for x in re.split(r"(?<=[.!?。？！…])\s*", text.strip()) if x]
+    total = sum(len(x) for x in sents) or 1
+    cjk = is_cjk(text)
+    words, t = [], s0
+    for x in sents:
+        d = (s1 - s0) * len(x) / total
+        words.append(W(("" if cjk or not words else " ") + x, t, t + d))
+        t += d
+    return words
+
+
+class Transcribe2Engine:
+    """Cohere Transcribe 2 (14개 언어). 지원하지 않는 언어·GPU 없음·로드 실패·메모리 부족이면 Fallback 을 던지고
+    서버가 Whisper 워커로 넘김 (이미 처리한 구간과 자막은 그대로 두고 나머지만)"""
+
+    name = "transcribe2"
+
+    def __init__(self):
+        self.model = None
+        self.proc = None
+        self.detector = LangDetector()
+        self.session = {}  # id(pcm) -> 자동 언어 세션 정보 (영상당 하나)
+        self.emitted = 0
+
+    def load(self):
+        if self.model is not None:
+            return
+        if T2_FAULT == "nogpu" or not torch.cuda.is_available():
+            raise Fallback("GPU 없음")
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
+        if total < T2_MIN_VRAM:
+            raise Fallback(f"GPU 메모리 {total:.0f}GB (Transcribe 2 는 {T2_MIN_VRAM:g}GB 이상에서 사용)")
+        try:
+            if T2_FAULT == "load":
+                raise RuntimeError("시험용 로드 실패 (STT_T2_FAULT=load)")
+            log(f"모델 불러오기: {T2_MODEL} ({T2_REVISION or '최신'})")
+            kw = {"revision": T2_REVISION} if T2_REVISION else {}
+            self.proc = AutoProcessor.from_pretrained(T2_MODEL, **kw)
+            # use_kernels=False: 허브 커널(liger)을 받아 triton 을 요구해 Windows 에서 로드 실패
+            self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                T2_MODEL, device_map="cuda", dtype=torch.bfloat16, use_kernels=False, **kw).eval()
+        except Exception as e:  # noqa: BLE001
+            self.release()
+            raise Fallback(f"모델 로드 실패: {str(e)[:200]}") from e
+
+    def release(self):
+        self.model = self.proc = None
+        import gc
+
+        gc.collect()
+        try:
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def detect(self, pcm, a, b=None):
+        """[a, a+300초) 말소리로 언어 확률. 말소리가 모자라면 None"""
+        dur = len(pcm) / SR
+        audio, voiced = voiced_sample(pcm, a, min(dur, b if b is not None else a + DETECT_LOOKAHEAD))
+        if voiced < DETECT_MIN_VOICED:
+            return None
+        probs = self.detector.probs(audio)
+        top = max(probs, key=probs.get)
+        sup = {k: v for k, v in probs.items() if k in T2_LANGS}
+        return {"top": top, "p": probs[top], "sup": sum(sup.values()), "lang": max(sup, key=sup.get) if sup else "",
+                "voiced": voiced}
+
+    def route(self, pcm, a, lang):
+        """언어 지정이면 지원 여부만. 자동이면 영상(세션)마다 한 번 감지해 정하고, 이후 탐색 위치가 확실한 미지원
+        언어일 때만 Whisper 로 넘김 (낮은 확률 하나로 바꾸지 않음)"""
+        if lang:
+            if lang not in T2_LANGS:
+                raise Fallback(f"지원하지 않는 언어 ({lang})")
+            return {"lang": lang}
+        sess = self.session.get(id(pcm))
+        if sess is None:
+            info = self.detect(pcm, a)
+            if info is None:
+                raise Fallback("언어 감지에 쓸 말소리 부족")
+            log(f"[{a:.1f}] 언어 감지: {info['top']} {info['p']:.2f}, 지원 언어 합 {info['sup']:.2f}")
+            if info["sup"] < ROUTE_MIN:
+                raise Fallback(f"지원하지 않는 언어로 보임 ({info['top']} {info['p']:.2f})")
+            self.session = {id(pcm): info}
+            return info
+        if a > 1.0:
+            info = self.detect(pcm, a, a + 120)
+            if info and info["voiced"] >= REGION_MIN_VOICED and info["sup"] <= UNSUPPORTED_MAX:
+                raise Fallback(f"{a:.0f}초부터 지원하지 않는 언어 ({info['top']} {info['p']:.2f})")
+        return sess
+
+    def windows(self, pcm, a, b, segs):
+        """[a,b) 를 T2_WINDOW 초 이하 창으로: 말소리 사이 쉼(0.1초 이상)의 가운데에서 끊고, 창은 빈틈없이 이어짐
+        (말소리 감지에서 빠진 배경음악 속 대사도 같이 들어가도록). (시작, 끝, 창 안 말소리 초)"""
+        if T2_INPUT == "vad":
+            return [(g0, g1, g1 - g0) for g0, g1 in group_segments(segs, T2_WINDOW)]
+        out, pos = [], a
+        while b - pos > 0.05:
+            limit = pos + T2_WINDOW
+            if limit >= b:
+                end = b
+            else:
+                cuts = [(s1 + n0) / 2 for (_, s1), (n0, _) in zip(segs, segs[1:]) if n0 - s1 >= 0.1 and pos + 1 < (s1 + n0) / 2 <= limit]
+                inside = [s for s in segs if s[0] < limit < s[1] and s[0] > pos + 1]
+                end = cuts[-1] if cuts else inside[0][0] if inside else limit
+            speech = sum(max(0.0, min(s1, end) - max(s0, pos)) for s0, s1 in segs)
+            out.append((pos, end, speech))
+            pos = end
+        return out
+
+    def transcribe(self, pcm, a, b, lang):
+        a, b = float(a), float(b)
+        sess = self.route(pcm, a, lang)
+        self.load()
+        detected = lang or sess.get("lang", "")
+        start = context_start(pcm, a, SEEK_LEAD) if a > 0 else a  # 탐색 위치 앞 문맥 (그 부분 줄은 버림)
+        # 첫 창은 그 앞부분만 말소리 감지해 바로 (긴 영상 전체 감지는 20분에 약 1초), 나머지는 첫 창 끝부터 감지
+        head = min(b, start + T2_WINDOW + 15)
+        segs = speech_segments(pcm, start, head)
+        wins = self.windows(pcm, start, head, segs)[:1] if head < b else self.windows(pcm, start, b, segs)
+        i, first = 0, True
+        while True:
+            if i >= len(wins):
+                if not wins or wins[-1][1] >= b - 0.05:
+                    break
+                # 첫 자막을 낸 다음에 전체 말소리 감지 (중간부터 감지하면 감지 결과가 조금 달라져 뒤 창 경계가 모두 바뀜)
+                segs = speech_segments(pcm, start, b)
+                wins += self.windows(pcm, wins[-1][1], b, segs)
+                continue
+            batch = wins[i: i + (1 if first else T2_BATCH)]  # 첫 창은 혼자 처리해 첫 자막을 빨리
+            i += len(batch)
+            first = False
+            bad = None
+            if not lang:
+                # 창마다 확실한 미지원 언어인지 (감지 1회 약 0.06초). 그 창부터는 Whisper 로 (앞 창들은 처리)
+                for k, (w0, w1, _) in enumerate(batch):
+                    info = self.detect(pcm, w0, w1)
+                    if info and info["voiced"] >= WINDOW_MIN_VOICED and info["sup"] <= UNSUPPORTED_MAX:
+                        bad = (w0, info)
+                        batch = batch[:k]
+                        break
+            todo = [w for w in batch if not (T2_SKIP_SILENT and w[2] < 0.2)]
+            cues = [c for c in self.run_batch(pcm, todo, lang, sess, segs) if c["s"] >= a - 0.3] if todo else []
+            self.emitted += len(cues)
+            if batch:
+                yield sorted(cues, key=lambda c: c["s"]), batch[-1][1], detected, self.name
+            if bad:
+                raise Fallback(f"{bad[0]:.0f}초부터 지원하지 않는 언어 ({bad[1]['top']} {bad[1]['p']:.2f})")
+        yield [], b, detected, self.name
+
+    def pin_lang(self, audio):
+        """T2_LANG_MODE=pin: 이 창이 지원 언어 하나로 확실하면(0.9 이상) 그 언어를 지정, 아니면 모델 자동"""
+        probs = self.detector.probs(audio)
+        top = max(probs, key=probs.get)
+        return top if top in T2_LANGS and probs[top] >= 0.9 else None
+
+    def run_batch(self, pcm, wins, lang, sess, segs):
+        if self.emitted and T2_FAULT == "exit_after_first":
+            log("시험용 워커 종료 (STT_T2_FAULT=exit_after_first)")
+            os._exit(3)
+        audios = [pcm[int(w0 * SR): int(w1 * SR)] for w0, w1, _ in wins]
+        langs = [lang] * len(wins) if lang else [self.pin_lang(x) for x in audios] if T2_LANG_MODE == "pin" else None
+        cues = self.recognize(audios, [(w0, w1) for w0, w1, _ in wins], langs, lang, sess, segs)
+        if not lang and T2_REFILL:
+            cues = sorted(cues + self.refill(pcm, wins, cues, sess, segs), key=lambda c: c["s"])
+        return cues
+
+    def refill(self, pcm, wins, cues, sess, segs):
+        """언어 자동일 때: 결과 줄이 덮지 못한 말소리(REFILL_MIN 초 이상)만 그 구간 소리로 언어를 감지해 그 언어를 지정해
+        다시 받아씀. 실측: auto 는 한 창의 주 언어와 다른 짧은 발화를 번역하지 않고 통째로 빠뜨림
+        (synthEnJa01 52~58초 일본어, zj4nBolMtq8 74.9초 한국어 내레이션)"""
+        spans = []
+        for w0, w1, _ in wins:
+            for s0, s1 in segs:
+                if s1 <= w0 or s0 >= w1:
+                    continue
+                for m0, m1 in uncovered([max(s0, w0), min(s1, w1)], cues):
+                    if m1 - m0 < REFILL_MIN:
+                        continue
+                    if spans and m0 - spans[-1][1] < 0.6 and m1 - spans[-1][0] <= T2_WINDOW:
+                        spans[-1][1] = m1
+                    else:
+                        spans.append([m0, m1])
+        todo = []
+        for m0, m1 in spans:
+            a0, a1 = max(0.0, m0 - 0.2), m1 + 0.2
+            audio = pcm[int(a0 * SR): int(a1 * SR)]
+            probs = self.detector.probs(audio)
+            sup = {k: v for k, v in probs.items() if k in T2_LANGS}
+            lg = max(sup, key=sup.get) if sup else None
+            if lg and sup[lg] >= 0.5:
+                todo.append(((a0, a1), audio, lg))
+        if not todo:
+            return []
+        got = self.recognize([x[1] for x in todo], [x[0] for x in todo], [x[2] for x in todo], None, sess, segs)
+        got = [c for c in got if not repeats(c, cues)]
+        if got:
+            log(f"빠진 말소리 {len(todo)}곳을 그 언어로 다시 받아씀 ({','.join(x[2] for x in todo)}): {len(got)}줄")
+        return got
+
+    def recognize(self, audios, spans, langs, lang, sess, segs):
+        """오디오 조각들을 한 번에 받아쓰고 단어 정렬해 자막으로. spans: 조각마다 영상 시각 (시작, 끝)"""
+        try:
+            if self.emitted and T2_FAULT == "oom_after_first":
+                raise torch.cuda.OutOfMemoryError("시험용 메모리 부족 (STT_T2_FAULT=oom_after_first)")
+            inputs = self.proc.apply_transcription_request(audios, language=langs).to(self.model.device, dtype=self.model.dtype)
+            with torch.inference_mode():
+                out = self.model.generate(**inputs, return_alignment_logits=True)
+            # 깨진 글자(U+FFFD): 미지원 언어 소리를 받아쓸 때 나옴
+            texts = [t.replace("\ufffd", "") for t in self.proc.decode(
+                out.sequences, skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"])]
+            base = [(langs or [None] * len(texts))[k] or sess.get("lang") for k in range(len(texts))]
+            alangs = [align_lang(t, base[k]) for k, t in enumerate(texts)]
+            aligned = self.proc.align_word_timestamps(texts, out.alignment_logits, inputs["attention_mask"],
+                                                      language=alangs, audio_chunk_index=inputs["audio_chunk_index"])
+            # 가나·한자와 라틴 문자가 섞인 창은 단어 단위로 한 번 더 정렬 (합칠 때 라틴 문자 단어에만 씀)
+            dual = [alangs[k] in ("ja", "zh") and has_latin_words(t) for k, t in enumerate(texts)]
+            wordal = self.proc.align_word_timestamps(
+                texts, out.alignment_logits, inputs["attention_mask"],
+                language=[b if b in LATIN_T2 else "en" for b in base],
+                audio_chunk_index=inputs["audio_chunk_index"]) if any(dual) else [None] * len(texts)
+        except torch.cuda.OutOfMemoryError as e:
+            self.release()
+            raise Fallback("GPU 메모리 부족") from e
+        except RuntimeError as e:
+            if "cuda" in str(e).lower():
+                self.release()
+                raise Fallback(f"GPU 오류: {str(e)[:150]}") from e
+            raise
+        cues = []
+        for k, ((w0, w1), text, al, wal, audio) in enumerate(zip(spans, texts, aligned, wordal, audios)):
+            fixed = lang or (langs[k] if langs else None)  # 언어를 지정해 받아쓴 조각이면 그 언어로 표시
+            if not text.strip():
+                continue
+            chunks = al.get("chunks") or []
+            if not chunks or any(c["timestamp"][1] - c["timestamp"][0] > MAX_TOKEN_SEC for c in chunks):
+                log(f"[{w0:.1f}-{w1:.1f}] 단어 정렬 실패 -> 말소리 구간 시각으로 대신 ({al.get('alignment_error')})")
+                words = spread_words(text, segs, w0, w1)
+            else:
+                words = restore_words(text, chunks, w0)
+                wchunks = (wal or {}).get("chunks") or []
+                if wchunks:
+                    # 단어 단위 정렬에서는 가나·한자 부분이 긴 한 단어로 뭉치므로 라틴 문자 단어의 길이만 봄
+                    ww = restore_words(text, wchunks, w0)
+                    if not any(is_latin_word(w) and w.end - w.start > MAX_TOKEN_SEC for w in ww):
+                        words = merge_alignments(words, ww)
+            latin = None
+            for c in [c for run in script_runs(words) for c in words_to_cues(run)]:
+                if implausible(c):
+                    continue
+                orig = c["o"]
+                c["o"] = collapse_repeats(orig)
+                t = _norm(c["o"])
+                # 되풀이만 남은 줄(글자 두 종류 이하)이나 바로 앞 줄과 같은 줄은 버림
+                if (c["o"] != orig and len(set(t)) <= 2) or (cues and _norm(cues[-1]["o"]) == t):
+                    continue
+                if script_lang(c["o"]) == "ko":
+                    c["o"] = c["o"].replace("。", ".")  # 언어 자동이면 한국어에도 일본어 마침표가 붙음
+                c["l"] = fixed or self.cue_lang(c["o"], sess, audio, latin)
+                if text_script_lang(c["o"]) == "latin" and not fixed:
+                    latin = c["l"]
+                cues.append(c)
+        return cues
+
+    def cue_lang(self, text, sess, audio, latin):
+        """언어 자동일 때 줄의 언어 (Transcribe 2 는 언어를 알려주지 않음): 글자 종류로, 라틴 문자면 세션 언어가
+        라틴 문자 언어일 때 그것, 아니면 그 창 소리로 라틴 문자 언어 중에서 감지 (세션 언어는 참고로만)"""
+        sl = text_script_lang(text)
+        s = sess.get("lang", "")
+        if sl == "han":
+            return s if s in ("ja", "zh") else "zh"
+        if sl == "latin":
+            if s in LATIN_T2:
+                return s
+            if latin:
+                return latin
+            probs = self.detector.probs(audio)
+            return max(LATIN_T2, key=lambda k: probs.get(k, 0.0))
+        return sl or s
+
+
 def make_engine():
-    return {"haas": HaasEngine, "qwen": QwenEngine, "nemotron": NemotronEngine}.get(ENGINE, WhisperEngine)()
+    return {"haas": HaasEngine, "qwen": QwenEngine, "nemotron": NemotronEngine,
+            "transcribe2": Transcribe2Engine}.get(ENGINE, WhisperEngine)()
 
 
 engine = None  # 작업 스레드에서 처음 쓸 때 생성
@@ -773,7 +1265,7 @@ def next_gap(covered, pos, dur):
 
 # ---------------- 작업 루프 ----------------
 cv = threading.Condition()
-pending = None  # (videoId, from, lang)
+pending = None  # (videoId, from, lang, 이미 처리된 구간)
 jobs = {}  # (videoId, 요청 언어) -> {"covered": [[a,b],...], "dur": float, "audio": str}
 
 
@@ -803,8 +1295,9 @@ def run_pass(vid, job, a, b, lang):
     cursor = a
     last = 0.0
     for cues, end, detected, used in engine.transcribe(job["pcm"], a, b, lang):
-        if cues:
-            emit({"ev": "cues", "videoId": vid, "req": lang, "cues": cues, "lang": detected, "used": used})
+        # cov: 이번에 처리를 마친 구간. 서버가 모아 두었다가 워커가 바뀌면(대체 엔진) 나머지 구간만 맡김
+        emit({"ev": "cues", "videoId": vid, "req": lang, "cues": cues, "lang": detected, "used": used,
+              "cov": [round(cursor, 2), round(max(cursor, end), 2)]})
         job["covered"].append([cursor, end])
         cursor = max(cursor, end)
         if time.time() - last > 1.0:
@@ -819,7 +1312,7 @@ def run_pass(vid, job, a, b, lang):
     return "ok"
 
 
-def run_job(vid, pos, lang):
+def run_job(vid, pos, lang, covered=()):
     key = (vid, lang)
     job = jobs.get(key)
     if job is None:
@@ -830,6 +1323,8 @@ def run_job(vid, pos, lang):
         jobs[key] = job
         while len(jobs) > 3:
             jobs.pop(next(iter(jobs)))
+    # 다른 엔진이 이미 처리한 구간 (Transcribe 2 -> Whisper 대체 시 서버가 넘겨줌)은 다시 하지 않음
+    job["covered"] += [[float(x), float(y)] for x, y in covered if y > x]
     global engine
     emit_status(vid, lang, "loading", "음성 인식 모델 준비 중…")
     if engine is None:
@@ -838,6 +1333,9 @@ def run_job(vid, pos, lang):
         gap = next_gap(job["covered"], pos, job["dur"])
         if gap is None:
             emit_status(vid, lang, "done", "완료", 1)
+            if ENGINE == "transcribe2" and torch.cuda.is_available():  # 측정용: 이 프로세스의 GPU 메모리 최대치
+                log(f"VRAM 최대: reserved {torch.cuda.max_memory_reserved() / 2**30:.2f}GB, "
+                    f"allocated {torch.cuda.max_memory_allocated() / 2**30:.2f}GB")
             jobs.pop(key, None)
             if not any(v == vid for v, _ in jobs):  # 같은 영상을 쓰는 작업이 없을 때만 오디오 삭제
                 try:
@@ -846,7 +1344,14 @@ def run_job(vid, pos, lang):
                     pass
             return
         emit_progress(vid, lang, job)
-        res = run_pass(vid, job, gap[0], gap[1], lang)
+        try:
+            res = run_pass(vid, job, gap[0], gap[1], lang)
+        except Fallback as f:
+            # Transcribe 2 를 쓸 수 없음: 처리한 구간을 알리고 이 작업을 끝냄 (서버가 Whisper 워커로 넘김)
+            log(f"Whisper 로 대체: {f.reason}")
+            jobs.pop(key, None)
+            emit({"ev": "fallback", "videoId": vid, "req": lang, "reason": f.reason, "covered": merge(job["covered"])})
+            return
         if res == "other":
             return
         if isinstance(res, tuple):
@@ -861,10 +1366,10 @@ def worker():
         with cv:
             while pending is None:
                 cv.wait()
-            vid, pos, lang = pending
+            vid, pos, lang, covered = pending
             pending = None
         try:
-            run_job(vid, pos, lang)
+            run_job(vid, pos, lang, covered)
         except Exception as e:  # noqa: BLE001
             log("작업 실패:", repr(e))
             emit_status(vid, lang, "error", str(e)[-400:])
@@ -904,7 +1409,9 @@ def main():
                 lang = str(msg.get("lang") or "")
                 if lang and not (lang.isalpha() and lang.islower() and len(lang) <= 3):
                     lang = ""
-                pending = (vid, float(msg.get("from", 0)), lang)
+                covered = msg.get("covered") or []
+                covered = [(float(x[0]), float(x[1])) for x in covered if isinstance(x, list) and len(x) == 2]
+                pending = (vid, float(msg.get("from", 0)), lang, covered)
                 cv.notify()
 
 

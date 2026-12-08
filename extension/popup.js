@@ -51,23 +51,25 @@ function checkHost() {
       $('hostText').textContent = r.stt ? '호스트 연결됨' : '연결됨 · 음성 인식 없음';
       el.title = r.stt ? '번역 + 음성 인식 사용 가능' : 'host/.venv 가 없어 음성 인식을 쓸 수 없습니다';
       el.classList.add('ok');
-      // 설치되지 않은 음성 인식 모델·번역 엔진은 고를 수 없게
-      // 저장된 선택이 이 PC에 없는 것이면 설치된 첫 항목으로 바꿔 저장 (설정은 PC 사이에 동기화되므로)
-      const mark = (sel, ready, keyOf) => {
+      // 설치되지 않은 음성 인식 모델·번역 엔진은 고를 수 없게.
+      // save: 저장된 선택이 이 PC에 없는 것이면 설치된 첫 항목으로 바꿔 저장 (번역 엔진).
+      // 음성 인식 모델은 저장하지 않음: 호스트가 이번 요청만 Whisper 로 대신하고, 설정은 고른 그대로 둠
+      // (설정은 PC 사이에 동기화되므로, Transcribe 2 를 설치한 PC 에서는 그대로 Transcribe 2 를 씀)
+      const mark = (sel, ready, keyOf, save) => {
         for (const o of sel.options) {
           const ok = !ready || ready[keyOf(o.value)];
-          o.disabled = !ok;
-          o.textContent = o.textContent.replace(/ \(미설치\)$/, '') + (ok ? '' : ' (미설치)');
+          o.disabled = !ok && (save || o.value !== sel.value);
+          o.textContent = o.textContent.replace(/ \(미설치[^)]*\)$/, '') + (ok ? '' : save ? ' (미설치)' : ' (미설치 · Whisper 사용)');
         }
         const cur = sel.options[sel.selectedIndex];
         const first = [...sel.options].find((o) => !o.disabled);
-        if (cur && cur.disabled && first) {
+        if (save && cur && cur.disabled && first) {
           sel.value = first.value;
           chrome.storage.sync.set({ [sel.id]: first.value });
         }
       };
-      mark($('sttEngine'), r.engines, (v) => v);
-      mark($('translator'), r.translators, (v) => v.split('-')[0]);
+      mark($('sttEngine'), r.engines, (v) => v, false);
+      mark($('translator'), r.translators, (v) => v.split('-')[0], true);
     } else {
       $('hostText').textContent = '호스트 꺼짐';
       el.title = 'Linux: systemctl --user status yt-ko / Windows: start.bat';
@@ -78,7 +80,7 @@ function checkHost() {
 checkHost();
 
 // ---------- 현재 영상의 원문/번역 언어 표시 ----------
-const ENGINE_NAMES = { haas: 'Haas-ja', qwen: 'Qwen3-ASR', whisper: 'Whisper', nemotron: 'Nemotron' };
+const ENGINE_NAMES = { transcribe2: 'Transcribe 2', haas: 'Haas-ja', qwen: 'Qwen3-ASR', whisper: 'Whisper', nemotron: 'Nemotron' };
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const trackLabel = (t) => `${langName(t.lang)}${t.kind === 'asr' ? ' (자동 생성)' : ''}`;
 const chip = (text, muted) => `<span class="chip${muted ? ' muted' : ''}">${esc(text)}</span>`;
@@ -104,6 +106,8 @@ function render(r) {
     else if (i.detected) { src = langName(i.detected); how = `${eng} · 자동 감지`; }
     else { src = '감지 중…'; how = eng; }
     if (i.engine === 'haas' && i.used === 'whisper') how += ' (일본어가 아니라 Whisper 사용)';
+    // 요청한 엔진 대신 Whisper 를 쓴 경우: 실제 엔진과 사유 (이 영상의 현재 요청 기준)
+    else if (i.fallback) how += ` (${ENGINE_NAMES[i.requested] || i.requested || '요청 엔진'} 대신 · ${i.fallback})`;
   } else if (i.mode === 'captions') {
     src = trackLabel(i);
     how = `유튜브 자막 · ${i.source === 'auto' ? '자동 선택' : '언어 지정'}`;
