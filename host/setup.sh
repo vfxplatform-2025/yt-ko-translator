@@ -73,17 +73,30 @@ else
   # 새 환경(.venv.new)에 설치·검증한 뒤에만 기존 환경(.venv)과 바꿈: 갱신 중 다운로드·검증이 실패해도 기존 환경은 그대로
   T2DIR=engines/transcribe2
   T2NEW="$T2DIR/.venv.new"
+  T2LIVE="$T2DIR/.venv"
+  T2OLD="$T2DIR/.venv.old"
   rm -rf "$T2NEW"
   if uv venv --relocatable --python 3.12 "$T2NEW" &&
      uv pip install --python "$T2NEW/bin/python" --index-url "https://download.pytorch.org/whl/$T2_TORCH_CUDA" \
        --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match \
        "torch==2.11.0+$T2_TORCH_CUDA" "torchaudio==2.11.0+$T2_TORCH_CUDA" -r requirements-transcribe2.txt &&
      "$T2NEW/bin/python" check_transcribe2.py --model; then   # 이 GPU 에서 받아쓰기+단어 정렬까지 확인 (모델도 이때 내려받음)
-    rm -rf "$T2DIR/.venv.old"
-    if [ -d "$T2DIR/.venv" ]; then mv "$T2DIR/.venv" "$T2DIR/.venv.old"; fi
-    mv "$T2NEW" "$T2DIR/.venv"
-    rm -rf "$T2DIR/.venv.old"
-    echo "[OK] Transcribe 2"
+    if [ ! -e "$T2OLD" ] &&
+       { [ ! -e "$T2LIVE" ] || mv -T "$T2LIVE" "$T2OLD"; }; then
+      if mv -T "$T2NEW" "$T2LIVE"; then
+        rm -rf "$T2OLD"
+        echo "[OK] Transcribe 2"
+      else
+        if [ -d "$T2OLD" ] && ! mv -T "$T2OLD" "$T2LIVE"; then
+          echo "[경고] 기존 Transcribe 2 환경을 복원하지 못했습니다. 백업은 $T2OLD 에 있습니다."
+        fi
+        rm -rf "$T2NEW"
+        echo "[경고] 검증한 Transcribe 2 환경을 $T2LIVE 로 옮기지 못했습니다."
+      fi
+    else
+      rm -rf "$T2NEW"
+      echo "[경고] 기존 Transcribe 2 환경을 백업하지 못했습니다. $T2LIVE 와 $T2OLD 를 확인하세요."
+    fi
   else
     rm -rf "$T2NEW"
     if [ -x "$T2DIR/.venv/bin/python" ]; then
