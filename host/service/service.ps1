@@ -412,6 +412,11 @@ switch ($Action) {
 
   'stop' {
     # 이 작업이 띄운 호스트만 끔 (작업 등록은 그대로. 다음 로그온·start.bat 에서 다시 뜸)
+    # 이 설치가 소유한 작업일 때만 (다른 설치의 같은 이름 작업을 Stop-ScheduledTask 로 끊지 않게)
+    $t = Get-Task
+    $owner = Owner-Of $t
+    if ($owner -eq 'none') { Say "등록된 작업이 없습니다 ($TaskPath$TaskName). 끌 작업 호스트가 없습니다."; exit 0 }
+    if ($owner -ne 'ours') { Refuse $t $owner; exit 1 }
     if (Stop-OurHost) { Say '작업 호스트 중지 완료 (작업 밖에서 띄운 호스트는 그대로)'; exit 0 } else { exit 4 }
   }
 
