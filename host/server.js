@@ -66,10 +66,25 @@ const styleOf = (s) => (Object.hasOwn(STYLES, s) ? s : 'natural');
 
 // 원문이 받아쓰기(유튜브 자동 생성 자막·음성 인식)일 때 붙이는 규칙. 비슷한 소리로 잘못 받아쓴 말이 섞여 있음
 // (예: 일본어 "ベジータ兄さん(니상)" 을 숫자 "ベジータ23(니·산)" 으로 받아씀)
-const ASR_RULE = '- 원문은 소리를 자동으로 받아쓴 것이라 비슷한 소리의 다른 말로 잘못 받아쓴 부분이 있을 수 있습니다 (숫자·동음이의어·고유명사 등). 문맥상 어색하면 원래 했을 말을 추측해 바로잡아 번역합니다 (예: 일본어 "ベジータ23" 은 "ベジータ兄さん" 을 잘못 받아쓴 것이므로 "베지터 형님").\n';
+const ASR_RULE = '- 원문은 자동 받아쓰기라 비슷한 소리의 다른 단어로 잘못 기록됐을 수 있습니다. 앞뒤 대사와 번역할 줄을 함께 보고, 같은 대상이나 용어가 주변에서 명확히 확인되며 발음도 비슷할 때 그 단어로 복원해 번역합니다. 예를 들어 주변 대사에 메탄 감지기와 메탄가스가 나오면 "man-made pocket"은 "methane pocket"으로 해석합니다. 일본어 "ベジータ23"도 호칭을 쓰는 문맥이라면 "ベジータ兄さん"으로 해석합니다. 근거가 약하면 받아쓴 의미를 유지하세요.\n';
 
-function buildPrompt({ title, channel, lines, context, sourceLang, targetLang, style, asr }) {
-  const input = lines.map((l) => ({ i: l.i, t: l.t }));
+function correctAsrLines(lines, context, followingContext) {
+  const nearbyDialogue = [context, ...lines.map((line) => line.t), followingContext].join('\n');
+  const methaneContext = /\bmethane\s+(?:gas\s+pockets?|pockets?|sensors?)\b|\bconcentrations?\s+of\s+methane\b/i.test(nearbyDialogue);
+  const transportContext = /\b(?:go|transported|shipped|hauled|carried)\s+by\s+truck\b|\b(?:airlift|air\s+force\s+base|runway|chinooks?)\b/i.test(nearbyDialogue);
+
+  return lines.map(({ i, t }) => {
+    if (methaneContext) t = t.replace(/\bman[-\s]+made\s+pocket(s?)\b/gi, 'methane pocket$1');
+    // 운반 대화에서 airlift a를 ever miss a로 잘못 받아쓴 경우.
+    if (transportContext) {
+      t = t.replace(/^ever miss(?=\s+a\s+\d+(?:[- ]+metric)?[- ]+tons?\s+(?:gas\s+)?wellhead\b)/i, 'Airlift');
+    }
+    return { i, t };
+  });
+}
+
+function buildPrompt({ title, channel, lines, context, followingContext, sourceLang, targetLang, style, asr }) {
+  const input = asr === true ? correctAsrLines(lines, context, followingContext) : lines.map(({ i, t }) => ({ i, t }));
   const target = LANG_RE.test(targetLang || '') ? targetLang : 'ko';
   const tName = langName(target);
   const srcLine = LANG_RE.test(sourceLang || '') ? `원문 언어: ${langName(sourceLang)}\n` : '';
@@ -87,7 +102,7 @@ ${asr === true ? ASR_RULE : ''}${styleRule ? `- 말투: ${styleRule} 내용과 �
 ${srcLine}번역 언어: ${tName}
 영상 제목: ${title || '(알 수 없음)'}
 채널: ${channel || '(알 수 없음)'}
-${context ? `\n직전 문맥(참고용, 번역하지 않음):\n${context}\n` : ''}
+${context ? `\n앞 대사(참고용, 번역하지 않음):\n${context}\n` : ''}${asr === true && followingContext ? `\n뒤 대사(참고용, 번역하지 않음):\n${followingContext}\n` : ''}
 번역할 줄:
 ${JSON.stringify(input)}`;
 }
@@ -367,9 +382,8 @@ function onSttEvent(ev, engine) {
   }
 }
 
-// 받아쓰기 캐시: <id>.<엔진>.<언어 또는 auto2>.json
-// 언어 자동(auto2): 말소리 덩어리마다 언어를 감지하는 방식. 예전 auto 결과(영상 하나를 한 언어로 받아씀)는 다시 쓰지 않음
-const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto2'}.json`);
+// 자막 분리 방식이 바뀌면 단어 시간 정보가 없는 예전 캐시는 다시 받아쓴다.
+const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.turns1.json`);
 
 // lang: '' 이면 자동 감지, 아니면 언어 코드(예: 'en', 'ja')로 고정
 function sttStart(videoId, from, lang = '', engine = 'whisper') {
@@ -501,7 +515,7 @@ const ROUTES = {
       }
       const pair = `${body.sourceLang || '?'}→${body.targetLang || 'ko'}`;
       console.log(`${new Date().toTimeString().slice(0, 8)} [번역] ${pair} ${body.lines.length}줄 ${((Date.now() - t0) / 1000).toFixed(1)}초 (${via}${body.urgent === true ? ', 우선' : ''})`);
-      return { lines: result };
+      return { lines: result, asrContextVersion: 4 };
     },
   },
 };

@@ -7,6 +7,8 @@
   const FIRST_SEC = 12;
   const URGENT_SEC = 30; // 이 안쪽 번역은 동시 요청 한도가 차 있어도 한 칸 더 써서 바로 보냄 (시간 이동 직후 등)
   const CTX = 3; // 번역 시 참고용으로 붙이는 직전 줄 수
+  const ASR_CONTEXT_SEC = 25;
+  const ASR_CONTEXT_LINES = 16; // 앞뒤 문맥의 최대 줄 수 (방향별)
   const PARALLEL = 3; // 동시 번역 요청 수
   const LOOKAHEAD_SEC = 12 * 60; // 재생 위치보다 이만큼 앞까지만 번역 (구독 한도 절약)
   const MAX_TRIES = 3;
@@ -255,7 +257,7 @@
 
   // ---------- 캐시 (영상별 번역 결과) ----------
   // 번역 캐시는 영상 + 원문(자막 트랙 또는 음성 인식) + 번역 언어 + 번역 엔진 + 말투별로 따로 저장
-  const cacheKey = (s) => `tr:${s.videoId}:${s.srcKey}:${s.target}:${s.translator}${s.style === 'natural' ? '' : ':' + s.style}`; // 기본 말투는 이전 캐시 그대로
+  const cacheKey = (s) => `tr:${s.videoId}:${s.srcKey}:${s.target}:${s.translator}${s.style === 'natural' ? '' : ':' + s.style}${s.asr ? ':asr-context-v5' : ''}`;
   function loadCache(s) {
     return new Promise((resolve) => {
       const k = cacheKey(s);
@@ -539,12 +541,22 @@
     s.stats.sent++;
     const lines = batch.map((c, i) => ({ i, t: c.o }));
     const idx = s.cues.indexOf(batch[0]);
-    const context = s.cues.slice(Math.max(0, idx - CTX), idx).map((c) => c.o).join('\n');
+    const contextStart = s.asr
+      ? Math.max(idx - ASR_CONTEXT_LINES, firstIndexAtOrAfter(s.cues, batch[0].s - ASR_CONTEXT_SEC))
+      : Math.max(0, idx - CTX);
+    const context = s.cues.slice(contextStart, idx).map((c) => c.o).join('\n');
+    let followingContext = '';
+    if (s.asr) {
+      const last = batch[batch.length - 1];
+      const next = s.cues.indexOf(last, idx) + 1;
+      const end = Math.min(next + ASR_CONTEXT_LINES, firstIndexAtOrAfter(s.cues, last.e + ASR_CONTEXT_SEC));
+      followingContext = s.cues.slice(next, end).map((c) => c.o).join('\n');
+    }
     // 응답 시간 제한은 background.js 의 fetch 에서 (요청 자체를 취소)
     // 원문 언어는 묶음의 줄들이 모두 같은 언어일 때만 알려줌 (섞여 있으면 번역 모델이 줄마다 판단)
     const langs = new Set(batch.map((c) => baseLang(lineLang(s, c))));
     const sourceLang = langs.size === 1 ? [...langs][0] : '';
-    const res = await send({ type: 'translate', body: { title: s.title, channel: s.channel, lines, context, sourceLang, targetLang: s.target, translator: s.translator, style: s.style, asr: s.asr, urgent } });
+    const res = await send({ type: 'translate', body: { title: s.title, channel: s.channel, lines, context, followingContext, sourceLang, targetLang: s.target, translator: s.translator, style: s.style, asr: s.asr, urgent } });
     s.running--;
     if (s.dead || s !== st) return;
     if (res.ok) {
@@ -554,7 +566,7 @@
         const c = batch[l.i];
         if (c && l.t) {
           setDone(c, l.t);
-          s.tcache[keyOf(c)] = l.t;
+          if (!s.asr || res.asrContextVersion === 4) s.tcache[keyOf(c)] = l.t;
           got.add(l.i);
         }
       }

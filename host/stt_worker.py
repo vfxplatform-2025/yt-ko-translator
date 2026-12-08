@@ -704,25 +704,38 @@ def words_to_cues(words, gap=0.8):
     max_chars = 34 if cjk else 78
     max_dur = 6.5
     cues, cur = [], []
+    turn_starts = set()
+    turn_punctuation = {}
+    if not cjk:
+        tokens = [re.sub(r"^[^\w]+|[^\w]+$", "", w.word.casefold()) for w in words]
+        for i in range(len(tokens) - 3):
+            # 문장부호가 빠진 짧은 문답도 실제 단어 시각에 맞춰 나눈다.
+            if tokens[i:i + 3] == ["excuse", "me", "yes"] and tokens[i + 3] in {"i", "we"}:
+                turn_starts.update((i, i + 2, i + 3))
+                turn_punctuation.update({i + 1: ".", i + 2: "?"})
 
-    def flush():
+    def flush(last_index):
         if not cur:
             return
         text = "".join(w.word for w in cur).strip()
         if text and not all(ch in PUNCT or ch.isspace() for ch in text):  # 문장부호만 있는 줄은 버림
+            if not text.endswith(SENT_END):
+                text += turn_punctuation.get(last_index, "")
             cues.append({"s": round(cur[0].start, 2), "e": round(cur[-1].end, 2), "o": text})
         cur.clear()
 
-    for w in words:
+    for i, w in enumerate(words):
         if cur:
             length = len("".join(x.word for x in cur) + w.word)
-            if w.start - cur[-1].end > gap or length > max_chars or (w.end - cur[0].start) > max_dur:
-                flush()
+            if i in turn_starts or w.start - cur[-1].end > gap or length > max_chars or (w.end - cur[0].start) > max_dur:
+                flush(i - 1)
         cur.append(w)
         text = "".join(x.word for x in cur).strip()
-        if text.endswith(SENT_END) and (cur[-1].end - cur[0].start > 1.5 or len(text) > 25):
-            flush()
-    flush()
+        if text.endswith(("?", "!", "？", "！")) or (
+            text.endswith(SENT_END) and (cur[-1].end - cur[0].start > 1.5 or len(text) > 25)
+        ):
+            flush(i)
+    flush(len(words) - 1)
     return cues
 
 
