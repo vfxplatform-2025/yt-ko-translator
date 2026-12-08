@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!--
+  Runs a console program without a window and returns its exit code.
+  Used by the yt-ko-translator logon task (service.ps1):
+    wscript.exe //B //Nologo run-hidden.wsf "<node.exe>" "<run-host.js>"
+  wscript.exe is a GUI program, so no console window is created at logon.
+  The child gets a hidden console (window style 0) and wscript waits for it,
+  so Task Scheduler's "Last Run Result" is the child's exit code.
+  (conhost.exe headless mode also hides the window but always returns 0.)
+-->
+<job>
+<script language="JScript"><![CDATA[
+var a = WScript.Arguments;
+if (a.length < 1) WScript.Quit(2);
+var cmd = '"' + a(0) + '"';
+for (var i = 1; i < a.length; i++) cmd += ' "' + a(i) + '"';
+WScript.Quit(new ActiveXObject('WScript.Shell').Run(cmd, 0, true));
+]]></script>
+</job>
