@@ -35,16 +35,29 @@
   let statusEl = null;
 
   // ---------- 설정 ----------
-  chrome.storage.sync.get(settings, (s) => {
-    settings = { ...settings, ...s };
+  let rawSettings = {};
+  function syncSettings(raw) {
+    rawSettings = { ...(raw || {}) };
+    settings = { ...YTKO_DEFAULTS, ...rawSettings, sttMode: resolveSttMode(rawSettings) };
+  }
+  chrome.storage.sync.get(null, (raw) => {
+    syncSettings(raw);
     applySettings();
   });
   // 이 설정이 바뀌면 번역을 새로 시작. 그중 KEEP_SHOWN_KEYS 만 바뀐 경우는 기존 번역을 임시로 계속 표시
-  const RESTART_KEYS = ['sttEnabled', 'preferStt', 'sttEngine', 'translator', 'style', 'sourceLang', 'targetLang'];
+  const RESTART_KEYS = ['sttMode', 'sttEnabled', 'preferStt', 'stt', 'sttEngine', 'translator', 'style', 'sourceLang', 'targetLang'];
   const KEEP_SHOWN_KEYS = ['translator', 'style'];
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
-    for (const k in changes) settings[k] = changes[k].newValue;
+    const nextRaw = { ...rawSettings };
+    for (const k in changes) {
+      if (changes[k].newValue === undefined) delete nextRaw[k];
+      else nextRaw[k] = changes[k].newValue;
+    }
+    if (('sttEnabled' in changes || 'preferStt' in changes || 'stt' in changes) && !('sttMode' in changes)) {
+      delete nextRaw.sttMode;
+    }
+    syncSettings(nextRaw);
     applySettings();
     lastShown = null;
     if ('enabled' in changes && !settings.enabled) setActive(false);
@@ -325,15 +338,18 @@
       setTimeout(() => st === s && start(carry), 800);
       return;
     }
-    showStatus('자막 불러오는 중…', false, 'busy');
+    const sttMode = resolveSttMode(rawSettings);
+    const forceStt = sttMode === 'always';
+    const allowStt = sttMode !== 'off';
+    showStatus(forceStt ? '음성 인식 준비 중…' : '자막 불러오는 중…', false, 'busy');
     let cap;
     try {
-      cap = await mainCall('getCaptions', { videoId, source, target, restyle: s.restyle });
+      cap = await mainCall('getCaptions', { videoId, source, target, restyle: s.restyle, metaOnly: forceStt });
     } catch (e) {
       if (st !== s) return;
-      // 자막 트랙은 있는데 데이터를 못 받은 경우(유튜브 차단 등) -> 음성 인식으로 대체
-      if (settings.sttEnabled) {
-        cap = { none: true, captionError: e.message };
+      // 자막 트랙은 있는데 데이터를 못 받은 경우(유튜브 차단 등) -> 음성 인식 허용 시 대체
+      if (allowStt) {
+        cap = { none: true, captionError: forceStt ? '' : e.message };
       } else {
         s.info.state = `자막 오류: ${e.message}`;
         return showStatus(s.info.state, true);
@@ -344,17 +360,9 @@
     s.channel = cap.channel;
     s.info.tracks = cap.tracks || [];
     s.info.sourceMissing = !!cap.sourceMissing;
-    // 유튜브 자동 생성 자막뿐이면, 설정에 따라 음성 인식(Whisper)을 대신 사용
-    if (!cap.none && !cap.skip && cap.kind === 'asr' && settings.preferStt && settings.sttEnabled) {
-      cap = { ...cap, none: true, viaPrefer: true };
-    }
-    // 제목은 번역 언어인데 자막은 다른 언어의 자동 생성 자막뿐이면 번역 언어 내레이션이 섞인 영상일 가능성이 큼
-    // (예: 한국 채널이 일본 영상에 한국어 설명을 붙인 숏츠). 자동 자막은 한 언어로만 받아써서 섞인 부분이 깨지므로,
-    // 원문 언어가 자동 감지면 말소리 덩어리마다 언어를 감지하는 음성 인식을 대신 사용
-    if (!cap.none && !cap.skip && settings.sttEnabled && source === 'auto' && cap.kind === 'asr' &&
-        (cap.tracks || []).every((t) => t.kind === 'asr') && baseLang(cap.lang) !== baseLang(target) &&
-        scriptLang(cap.title) === baseLang(target)) {
-      cap = { ...cap, none: true, viaMixed: true };
+    // 2번 스위치(모델 사용하여 음성 인식): 정식·자동 자막 여부와 관계없이 무조건 AI 음성 인식 사용
+    if (forceStt) {
+      cap = { ...cap, none: true, skip: '', viaForceStt: true };
     }
     const capInfo = (state) => Object.assign(s.info, { mode: 'captions', lang: cap.lang, kind: cap.kind, state });
     if (cap.skip === 'same') {
@@ -365,9 +373,8 @@
     if (cap.none) {
       s.info.mode = 'stt';
       s.info.captionError = cap.captionError || '';
-      s.info.viaPrefer = !!cap.viaPrefer;
-      s.info.viaMixed = !!cap.viaMixed;
-      if (!settings.sttEnabled) {
+      s.info.viaForceStt = !!cap.viaForceStt;
+      if (!allowStt) {
         s.info.state = '자막 없음 (음성 인식 꺼짐)';
         return showStatus('이 영상에는 자막이 없습니다 (음성 인식이 꺼져 있음)', true);
       }

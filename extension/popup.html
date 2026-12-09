@@ -56,8 +56,18 @@
   input[type=range] { width: 130px; accent-color: var(--accent); }
   #fsv, #spv { display: inline-block; width: 34px; text-align: right; color: var(--sub); font-size: 12px; }
 
-  /* 현재 영상 */
-  #now { padding: 8px 0 10px; display: flex; flex-direction: column; gap: 7px; }
+  /* 상단 현재 번역 상태 */
+  .status-card { padding: 8px 12px 10px; }
+  .status-card h3 { margin: 0 0 6px; }
+  #now { padding: 0; display: flex; flex-direction: column; gap: 7px; }
+  .src-badge { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start;
+               padding: 4px 10px; border-radius: 99px; font-weight: 700; font-size: 12px; }
+  .src-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+  .src-badge.manual { background: var(--ok-soft); color: var(--ok); }
+  .src-badge.auto { background: var(--warn-soft); color: var(--warn); }
+  .src-badge.ai { background: var(--accent-soft); color: var(--accent); }
+  .src-badge.bad { background: var(--bad-soft); color: var(--bad); }
+  .src-badge.idle { background: var(--bg); color: var(--sub); font-weight: 600; }
   .pair { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 99px;
           background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: 12px; }
@@ -71,7 +81,7 @@
   .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
   .bar.dim > i { opacity: .6; }
   .meta.debug { font-family: monospace; font-size: 10px; opacity: .75; }
-  .empty { color: var(--sub); font-size: 12px; padding: 4px 0; }
+  .empty { color: var(--sub); font-size: 12px; padding: 2px 0; }
 </style>
 </head>
 <body>
@@ -82,10 +92,37 @@
   </header>
 
   <main>
+    <section class="card status-card">
+      <h3>현재 번역 상태</h3>
+      <div id="now"><div class="empty">확인 중…</div></div>
+    </section>
+
     <section class="card">
       <div class="row">
         <div>번역 기능 사용<div class="sub">영상마다 플레이어의 번역 버튼으로 켜고 끕니다 (기본 꺼짐)</div></div>
         <label class="sw"><input type="checkbox" id="enabled"><span></span></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>음성 인식</h3>
+      <div class="row">
+        <div>자막 없는 경우만 음성 인식<div class="sub">나머지는 제공된 자막 사용</div></div>
+        <label class="sw"><input type="checkbox" id="sttMissingOnly"><span></span></label>
+      </div>
+      <div class="row">
+        <div>모델 사용하여 음성 인식<div class="sub">자막 있어도 AI 사용</div></div>
+        <label class="sw"><input type="checkbox" id="sttAlways"><span></span></label>
+      </div>
+      <div class="row">
+        <div>음성 인식 모델<div class="sub">음성 인식에 사용할 AI 모델</div></div>
+        <select id="sttEngine" style="width:150px">
+          <option value="transcribe2" title="ar de el en es fr it ja ko nl pl pt vi zh. 그 외 언어(예: 러시아어)는 받아쓰기가 깨지므로 Whisper를 고르세요">Cohere Transcribe 2 (14개 언어 · NVIDIA GPU)</option>
+          <option value="whisper">Whisper large-v3 (다국어)</option>
+          <option value="haas">Haas-ja (일본어 · 그 외 Whisper)</option>
+          <option value="qwen">Qwen3-ASR 1.7B (다국어)</option>
+          <option value="nemotron">Nemotron 3.5 ASR 0.6B (다국어)</option>
+        </select>
       </div>
     </section>
 
@@ -123,29 +160,7 @@
     </section>
 
     <section class="card">
-      <h3>현재 영상</h3>
-      <div id="now"><div class="empty">확인 중…</div></div>
-    </section>
-
-    <section class="card">
-      <div class="row">
-        <div>자막 없으면 음성 인식<div class="sub">오디오를 받아 직접 받아쓰기</div></div>
-        <label class="sw"><input type="checkbox" id="sttEnabled"><span></span></label>
-      </div>
-      <div class="row">
-        <div>음성 인식 모델<div class="sub">자막이 없을 때 받아쓰기에 사용</div></div>
-        <select id="sttEngine" style="width:150px">
-          <option value="transcribe2" title="ar de el en es fr it ja ko nl pl pt vi zh. 그 외 언어(예: 러시아어)는 받아쓰기가 깨지므로 Whisper를 고르세요">Cohere Transcribe 2 (14개 언어 · NVIDIA GPU)</option>
-          <option value="whisper">Whisper large-v3 (다국어)</option>
-          <option value="haas">Haas-ja (일본어 · 그 외 Whisper)</option>
-          <option value="qwen">Qwen3-ASR 1.7B (다국어)</option>
-          <option value="nemotron">Nemotron 3.5 ASR 0.6B (다국어)</option>
-        </select>
-      </div>
-      <div class="row">
-        <div>자동 생성 자막 대신 음성 인식<div class="sub">유튜브 자동 자막보다 정확 · 처음에 30초~1분 대기</div></div>
-        <label class="sw"><input type="checkbox" id="preferStt"><span></span></label>
-      </div>
+      <h3>표시</h3>
       <div class="row"><span>원문도 함께 표시</span><label class="sw"><input type="checkbox" id="showOriginal"><span></span></label></div>
       <div class="row"><span>글자 크기</span><span><input type="range" id="fontSize" min="16" max="48" step="1"><span id="fsv"></span></span></div>
       <div class="row">
