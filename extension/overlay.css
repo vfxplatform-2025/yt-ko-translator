@@ -32,6 +32,12 @@
 #ytko-overlay .ytko-pending {
   color: #aaa;
 }
+#ytko-overlay .ytko-err-line {
+  background: rgba(160, 24, 24, 0.9);
+  color: #fff;
+  font-size: 0.72em;
+  padding: 0.3em 0.75em;
+}
 #ytko-status {
   position: absolute;
   top: 10px;

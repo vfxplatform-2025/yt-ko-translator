@@ -18,7 +18,7 @@ fill($('sourceLang'), true);
 fill($('targetLang'), false);
 
 // 설정 칸: id 가 저장 키와 같음
-const TOGGLES = ['enabled', 'showOriginal'];
+const TOGGLES = ['enabled', 'showOriginal', 'translationCache'];
 const SELECTS = ['sourceLang', 'targetLang', 'sttEngine', 'translator', 'style'];
 let rawStored = {};
 
@@ -116,6 +116,7 @@ checkHost();
 
 // ---------- 상단 현재 번역 상태 표시 ----------
 const ENGINE_NAMES = { transcribe2: 'Cohere Transcribe 2', haas: 'Haas-ja', qwen: 'Qwen3-ASR', whisper: 'Whisper', nemotron: 'Nemotron' };
+const TRANSLATOR_SHORT = { codex: 'ChatGPT', 'claude-sonnet': 'Claude', 'claude-haiku': 'Claude' };
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const trackLabel = (t) => `${langName(t.lang)}${t.kind === 'asr' ? ' (자동 생성)' : ''}`;
 const badge = (text, kind) => `<div class="src-badge ${kind}">${esc(text)}</div>`;
@@ -151,31 +152,63 @@ function render(r) {
   const isErr = !!(i.state && !['active', 'loading', 'same'].includes(i.state));
 
   // 상단 번역 출처 배지 + 원문 -> 번역 칩
-  let src, how;
-  if (i.mode === 'stt') {
+  let src = '';
+  let how = '';
+  let showPair = true;
+  if (i.fatalCode) {
+    const trShort = TRANSLATOR_SHORT[i.translator] || '번역기';
+    const label = i.fatalCode === 'quota_exceeded'
+      ? `번역 중단 · ${trShort} 한도 초과`
+      : i.fatalCode === 'auth_error'
+        ? `번역 중단 · ${trShort} 인증 오류`
+        : `번역 오류 · ${trShort}`;
+    out.push(badge(label, 'bad'));
+    if (i.mode === 'captions') {
+      const isAsr = i.kind === 'asr';
+      src = trackLabel(i);
+      how = `${isAsr ? '유튜브 자동 생성 자막' : '제공된 정식 자막'} · ${i.source === 'auto' ? '자동 선택' : '언어 지정'}`;
+    } else if (i.mode === 'stt') {
+      const reqEng = ENGINE_NAMES[i.engine] || '음성 인식';
+      const usedEng = ENGINE_NAMES[i.used || i.engine] || reqEng;
+      if (i.source !== 'auto') { src = langName(i.source); how = `${usedEng} · 언어 지정`; }
+      else if (i.detected) { src = langName(i.detected); how = `${usedEng} · 자동 감지`; }
+      else { src = '감지 중…'; how = usedEng; }
+    } else {
+      showPair = false;
+    }
+  } else if (i.mode === 'stt') {
     const reqEng = ENGINE_NAMES[i.engine] || '음성 인식';
     const usedEng = ENGINE_NAMES[i.used || i.engine] || reqEng;
+    const sttOff = isErr && i.state.includes('음성 인식 꺼짐');
     if (isErr) {
-      out.push(badge(i.state.includes('음성 인식 꺼짐') ? '자막 없음 · 음성 인식 꺼짐' : `AI 모델 오류 · ${reqEng}`, 'bad'));
+      out.push(badge(sttOff ? '자막 없음 · 음성 인식 꺼짐' : `AI 모델 오류 · ${reqEng}`, 'bad'));
     } else {
       out.push(badge(`AI 모델 사용 중 · ${usedEng}`, 'ai'));
     }
-    if (i.source !== 'auto') { src = langName(i.source); how = `${usedEng} · 언어 지정`; }
-    else if (i.detected) { src = langName(i.detected); how = `${usedEng} · 자동 감지`; }
-    else { src = '감지 중…'; how = usedEng; }
-    // Haas 엔진 안의 동작: 일본어가 아니면 같은 Haas 환경의 Whisper 로 받아씀 (다른 엔진으로 넘긴 것이 아님)
-    if (i.engine === 'haas' && i.used === 'whisper') how += ' (Haas-ja 요청 · 일본어가 아니라 Whisper 사용)';
+    if (sttOff) {
+      showPair = false;
+    } else {
+      if (i.source !== 'auto') { src = langName(i.source); how = `${usedEng} · 언어 지정`; }
+      else if (i.detected) { src = langName(i.detected); how = `${usedEng} · 자동 감지`; }
+      else { src = '감지 중…'; how = usedEng; }
+      // Haas 엔진 안의 동작: 일본어가 아니면 같은 Haas 환경의 Whisper 로 받아씀 (다른 엔진으로 넘긴 것이 아님)
+      if (i.engine === 'haas' && i.used === 'whisper') how += ' (Haas-ja 요청 · 일본어가 아니라 Whisper 사용)';
+    }
   } else if (i.mode === 'captions') {
     const isAsr = i.kind === 'asr';
     out.push(badge(isAsr ? '유튜브 자동 자막 사용 중' : '정식 자막 사용 중', isAsr ? 'auto' : 'manual'));
     src = trackLabel(i);
     how = `${isAsr ? '유튜브 자동 생성 자막' : '제공된 정식 자막'} · ${i.source === 'auto' ? '자동 선택' : '언어 지정'}`;
+  } else if (isErr) {
+    out.push(badge('자막 오류', 'bad'));
+    showPair = false;
   } else {
     out.push(badge('자막 불러오는 중…', 'idle'));
     src = '불러오는 중…';
-    how = '';
   }
-  out.push(`<div class="pair">${chip(src, i.mode !== 'captions' && !i.detected && i.source === 'auto')}<span>→</span>${chip(langName(i.target))}</div>`);
+  if (showPair) {
+    out.push(`<div class="pair">${chip(src, i.mode !== 'captions' && !i.detected && i.source === 'auto')}<span>→</span>${chip(langName(i.target))}</div>`);
+  }
   if (how) out.push(meta(how));
 
   // 음성 인식 진행률

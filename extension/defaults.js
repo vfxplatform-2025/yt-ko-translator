@@ -11,6 +11,7 @@ globalThis.YTKO_DEFAULTS = Object.freeze({
   sttEngine: 'transcribe2',
   translator: 'codex',
   style: 'natural',
+  translationCache: false,
   sourceLang: 'auto',
   targetLang: 'ko',
 });

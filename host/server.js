@@ -128,6 +128,75 @@ function releaseIfIdle() {
 // ---------------- 번역 엔진: codex(ChatGPT 구독) 또는 Claude(Claude 구독). 팝업에서 고름 ----------------
 const TRANSLATORS = ['codex', 'claude-sonnet', 'claude-haiku'];
 const binOf = (t) => (t.startsWith('claude-') ? CLAUDE_BIN : CODEX_BIN);
+const translatorFamily = (t) => (String(t || '').startsWith('claude') ? 'claude' : 'codex');
+
+// 번역기 오류 분류: 사용량 한도 초과·인증 실패·실행 불가 같은 치명적 오류는 재시도 없이 즉시 차단
+function translatorError(raw, translator) {
+  const msg = String(raw && raw.message ? raw.message : raw || '').trim();
+  const isClaude = translatorFamily(translator) === 'claude';
+  const name = isClaude ? 'Claude' : 'ChatGPT (codex)';
+  const low = msg.toLowerCase();
+  const isQuota = /usage\s*limit|hit\s+your[\s\S]{0,30}limit|5-hour\s+limit|out\s+of\s+(?:usage\s+)?credits|insufficient_quota|quota\s*exceeded|rate[\s_-]*limit|too\s+many\s+requests|credit\s+balance|spending\s+limit|\b429\b/.test(low);
+  if (isQuota) {
+    const rm = msg.match(/(?:try\s+again\s+(?:at|in|after)|resets?(?:\s+(?:at|in))?|available\s+(?:again\s+)?(?:at|in))\s+([^.\n]+)/i);
+    const reset = rm ? rm[1].trim().replace(/[.)\]]+$/, '').slice(0, 60) : '';
+    const summary = reset ? `${name} 사용량 한도 초과 (해제: ${reset})` : `${name} 사용량 한도 초과`;
+    return { fatal: true, code: 'quota_exceeded', status: 429, translator, message: summary };
+  }
+  const isAuth = /not\s+logged\s+in|please\s+log\s*in|login\s+required|run\s+[`'"]?(?:codex|claude)\s+login|unauthorized|authentication\s+(?:failed|error|required)|invalid[\s_-]+(?:api[\s_-]+key|token)|\b401\b/.test(low);
+  if (isAuth) {
+    return { fatal: true, code: 'auth_error', status: 401, translator, message: `${name} 로그인 필요 또는 인증 오류` };
+  }
+  const isMissing = /enoent|not recognized as an internal or external command|command not found/.test(low);
+  if (isMissing) {
+    return { fatal: true, code: 'translator_unavailable', status: 503, translator, message: `${name} 실행 파일을 찾을 수 없음` };
+  }
+  return { fatal: false, code: '', status: 500, translator, message: msg || '번역 실패' };
+}
+
+// 번역기 정상 확인 캐시 (성공 결과만 짧게 캐시. 한도 초과 등 치명적 실패는 즉시 무효화)
+const CHECK_OK_TTL_MS = 45 * 1000;
+const translatorOkAt = new Map(); // translator -> timestamp
+const inflightChecks = new Map(); // translator -> Promise
+
+function markTranslatorOk(translator) {
+  translatorOkAt.set(translator, Date.now());
+}
+function invalidateTranslatorOk(translator) {
+  const fam = translatorFamily(translator);
+  for (const k of [...translatorOkAt.keys()]) {
+    if (translatorFamily(k) === fam) translatorOkAt.delete(k);
+  }
+}
+
+async function checkTranslator(requested) {
+  const translator = translatorOf(requested);
+  if (!translatorReady(translator)) {
+    invalidateTranslatorOk(translator);
+    const name = translatorFamily(translator) === 'claude' ? 'Claude' : 'ChatGPT (codex)';
+    throw httpError(503, `${name} 실행 파일을 찾을 수 없음`, { code: 'translator_unavailable', translator, fatal: true });
+  }
+  const okAt = translatorOkAt.get(translator) || 0;
+  if (Date.now() - okAt < CHECK_OK_TTL_MS) {
+    return { ok: true, translator, cached: true };
+  }
+  if (inflightChecks.has(translator)) return inflightChecks.get(translator);
+  const p = (async () => {
+    try {
+      await runTranslator('Reply with only: OK', translator);
+      markTranslatorOk(translator);
+      return { ok: true, translator, cached: false };
+    } catch (e) {
+      const info = translatorError(e, translator);
+      invalidateTranslatorOk(translator);
+      throw httpError(info.status, info.message, { code: info.code || 'translator_error', translator, fatal: info.fatal });
+    } finally {
+      inflightChecks.delete(translator);
+    }
+  })();
+  inflightChecks.set(translator, p);
+  return p;
+}
 
 // 실행 파일이 있는지 — 요청 처리 중에 기다리지 않도록 백그라운드에서 확인해 두고 그 값을 씀 (시작 때 + 1분마다)
 const binOk = new Map(); // bin -> true/false (확인 전에는 없음 = 있다고 봄)
@@ -254,17 +323,28 @@ async function translate(body) {
   const expected = lines.map((l) => l.i);
   const prompt = buildPrompt(body);
   const translator = translatorOf(body.translator);
+  if (!translatorReady(translator)) {
+    invalidateTranslatorOk(translator);
+    const name = translatorFamily(translator) === 'claude' ? 'Claude' : 'ChatGPT (codex)';
+    throw httpError(503, `${name} 실행 파일을 찾을 수 없음`, { code: 'translator_unavailable', translator, fatal: true });
+  }
   await acquire(body.urgent === true);
   try {
     let lastErr;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const text = await runTranslator(prompt, translator);
+        markTranslatorOk(translator);
         const { map, missing } = parseResult(text, expected);
         if (missing.length === 0 || attempt === 1) {
           return lines.map((l) => ({ i: l.i, t: map.get(l.i) ?? '' }));
         }
       } catch (e) {
+        const info = translatorError(e, translator);
+        if (info.fatal) {
+          invalidateTranslatorOk(translator);
+          throw httpError(info.status, info.message, { code: info.code, translator, fatal: true });
+        }
         lastErr = e;
       }
     }
@@ -563,11 +643,15 @@ const server = http.createServer((req, res) => {
     .then((out) => send(res, 200, out))
     .catch((e) => {
       if (e.status !== 400) console.error('[오류]', e.message);
-      send(res, e.status || 400, { error: e.message });
+      const out = { error: e.message };
+      if (e.code) out.code = e.code;
+      if (e.translator) out.translator = e.translator;
+      if (e.fatal) out.fatal = true;
+      send(res, e.status || 400, out);
     });
 });
 
-const httpError = (status, message) => Object.assign(new Error(message), { status });
+const httpError = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
 // POST 경로: 본문 크기 제한 + 처리 함수 (throw 하면 오류 응답, 기본 400)
 const ROUTES = {
@@ -581,6 +665,10 @@ const ROUTES = {
       }
       return { ok: true, codex: codex.running };
     },
+  },
+  '/translator/check': {
+    limit: 1e3,
+    handle: async (b) => checkTranslator(String(b.translator || 'codex')),
   },
   '/stt/start': {
     limit: 1e5,
@@ -600,6 +688,7 @@ const ROUTES = {
       try {
         result = await translate(body);
       } catch (e) {
+        if (e && e.status) throw e;
         throw httpError(500, e.message);
       }
       const pair = `${body.sourceLang || '?'}→${body.targetLang || 'ko'}`;
