@@ -14,7 +14,16 @@ async function call(path, body, timeoutMs = 30000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { ok: false, status: r.status, error: j.error || `HTTP ${r.status}` };
+    if (!r.ok) {
+      return {
+        ok: false,
+        status: r.status,
+        error: j.error || `HTTP ${r.status}`,
+        code: j.code || '',
+        fatal: !!j.fatal,
+        translator: j.translator || '',
+      };
+    }
     return { ok: true, ...j };
   } catch (e) {
     const timedOut = e.name === 'TimeoutError';
@@ -25,11 +34,12 @@ async function call(path, body, timeoutMs = 30000) {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   let p;
   if (msg.type === 'translate') p = call('/translate', msg.body, TRANSLATE_TIMEOUT_MS);
+  else if (msg.type === 'translator-check') p = call('/translator/check', { translator: msg.translator || 'codex' }, 45000);
   else if (msg.type === 'health') p = call('/health', null, 5000);
   else if (msg.type === 'session') p = call('/session', { action: msg.action, id: msg.id, translator: msg.translator || 'codex' }, 20000);
-  else if (msg.type === 'stt-start') p = call('/stt/start', { videoId: msg.videoId, from: msg.from, lang: msg.lang || '', engine: msg.engine || 'whisper' });
+  else if (msg.type === 'stt-start') p = call('/stt/start', { videoId: msg.videoId, from: msg.from, lang: msg.lang || '', engine: msg.engine || 'transcribe2' });
   else if (msg.type === 'stt-poll') {
-    const q = new URLSearchParams({ videoId: msg.videoId, lang: msg.lang || '', engine: msg.engine || 'whisper', since: String(Number(msg.since) || 0) });
+    const q = new URLSearchParams({ videoId: msg.videoId, lang: msg.lang || '', engine: msg.engine || 'transcribe2', since: String(Number(msg.since) || 0) });
     p = call(`/stt/poll?${q}`);
   } else return;
   p.then(sendResponse);

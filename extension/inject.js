@@ -117,7 +117,8 @@
   }
 
   // restyle: 번역 말투를 고른 경우. 원문이 번역 언어와 같아도 건너뛰지 않음 (말투만 바꿔 다시 씀)
-  async function getCaptions(videoId, source = 'auto', target = 'ko', restyle = false) {
+  // metaOnly: 자막이 있어도 AI 음성 인식을 강제 사용할 때(2번 스위치) 자막 본문을 받지 않고 영상 정보·트랙 목록만 조회
+  async function getCaptions(videoId, source = 'auto', target = 'ko', restyle = false, metaOnly = false) {
     // 플레이어 응답이 준비될 때까지 잠시 대기
     let pr = null;
     for (let i = 0; i < 30 && !pr; i++) {
@@ -133,7 +134,7 @@
         pr.captions.playerCaptionsTracklistRenderer.captionTracks) ||
       [];
     const list = tracks.map((t) => ({ lang: t.languageCode, kind: t.kind || '' }));
-    if (!tracks.length) return { title, channel, none: true, tracks: list };
+    if (metaOnly || !tracks.length) return { title, channel, none: true, tracks: list };
 
     const { track, sourceMissing } = pickTrack(tracks, source, target, originalAudioLang(pr));
     const base = { title, channel, lang: track.languageCode, kind: track.kind || '', tracks: list, sourceMissing };
@@ -187,7 +188,7 @@
     if (ev.source !== window || !d || d.ytko !== 'req') return;
     try {
       let result;
-      if (d.type === 'getCaptions') result = await getCaptions(d.payload.videoId, d.payload.source, d.payload.target, !!d.payload.restyle);
+      if (d.type === 'getCaptions') result = await getCaptions(d.payload.videoId, d.payload.source, d.payload.target, !!d.payload.restyle, !!d.payload.metaOnly);
       else throw new Error('unknown type');
       window.postMessage({ ytko: 'res', id: d.id, result }, '*');
     } catch (e) {
