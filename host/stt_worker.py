@@ -972,6 +972,45 @@ class Transcribe2Engine:
             pos = end
         return out
 
+    def carry_session(self, src_pcm, dst_pcm):
+        """부분 슬라이스에서 감지한 참고 언어를 전체 오디오 세션으로 이어받아 중복 감지 방지"""
+        sess = self.session.get(id(src_pcm))
+        if sess is not None:
+            self.session[id(dst_pcm)] = sess
+
+    def transcribe_slice(self, slice_pcm, slice_offset, pos, lang):
+        """플레이바 위치(pos) 주변 부분 PCM 슬라이스에서 첫 창만 빠르게 받아쓰고 절대 영상 시각으로 반환"""
+        self.load()
+        slice_dur = len(slice_pcm) / SR
+        if slice_dur < 0.5:
+            return [], pos, lang, self.name
+        sess = self.route(slice_pcm, 0.0, lang)
+        detected = lang or sess.get("lang", "")
+        seek_local = max(0.0, min(slice_dur, pos - slice_offset))
+        start = context_start(slice_pcm, seek_local, SEEK_LEAD) if seek_local > 0 else 0.0
+        segs = speech_segments(slice_pcm, start, slice_dur)
+        wins = self.windows(slice_pcm, start, slice_dur, segs)[:1]
+        if not wins:
+            return [], pos, detected, self.name
+        w0, w1, sp = wins[0]
+        cues = []
+        if not (T2_SKIP_SILENT and sp < 0.2):
+            for cue in self.run_batch(slice_pcm, [wins[0]], lang, sess, segs, seek_local):
+                tail = cue.pop("seek_tail", None)
+                if cue["e"] <= seek_local:
+                    continue
+                if cue["s"] >= seek_local - 0.3:
+                    chosen = cue
+                elif tail:
+                    chosen = tail
+                else:
+                    continue
+                chosen["s"] = round(chosen["s"] + slice_offset, 2)
+                chosen["e"] = round(chosen["e"] + slice_offset, 2)
+                cues.append(chosen)
+        self.emitted += len(cues)
+        return sorted(cues, key=lambda c: c["s"]), slice_offset + w1, detected, self.name
+
     def transcribe(self, pcm, a, b, lang):
         a, b = float(a), float(b)
         sess = self.route(pcm, a, lang)
@@ -1170,37 +1209,136 @@ def make_engine():
 engine = None  # 작업 스레드에서 처음 쓸 때 생성
 
 
-# ---------------- 오디오 다운로드 ----------------
+# ---------------- 오디오 다운로드 & 단기 캐시 ----------------
+AUDIO_CACHE_MAX = max(1, int(os.environ.get("STT_AUDIO_CACHE_MAX", "3")))
+QUICK_SLICE_SEC = float(os.environ.get("STT_QUICK_SLICE_SEC", "45"))
+
+
 def find_audio(vid):
     for p in glob.glob(os.path.join(AUDIO_DIR, vid + ".*")):
-        if not p.endswith((".part", ".ytdl", ".temp")):
-            return p
+        base = os.path.basename(p)
+        if ".tmp." in base or p.endswith((".part", ".ytdl", ".temp")):
+            continue
+        try:
+            os.utime(p, None)  # LRU 갱신
+        except OSError:
+            pass
+        return p
     return None
 
 
-def download_audio(vid, lang):
+def prune_audio_cache(keep=AUDIO_CACHE_MAX, active_vids=()):
+    """완료된 오디오 파일을 최근 사용 순(mtime)으로 최대 keep 개만 유지"""
+    active = set(active_vids)
+    files = []
+    for p in glob.glob(os.path.join(AUDIO_DIR, "*")):
+        base = os.path.basename(p)
+        if ".tmp." in base or p.endswith((".part", ".ytdl", ".temp")):
+            continue
+        vid = base.split(".", 1)[0]
+        if vid in active:
+            continue
+        try:
+            files.append((os.path.getmtime(p), p))
+        except OSError:
+            pass
+    files.sort(reverse=True)
+    for _, p in files[keep:]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def resolve_stream_url(vid):
+    """플레이바 우선 부분 추출용 오디오 스트림 URL 빠른 획득 (android_vr 우선, 실패 시 기본 node 폴백)"""
+    yt_url = "https://www.youtube.com/watch?v=" + vid
+    attempts = [
+        (["--extractor-args", "youtube:player_client=android_vr"], 12),
+        (["--js-runtimes", "node"], 15),
+    ]
+    for extra, timeout in attempts:
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--no-playlist", "--no-warnings",
+            "-g", "-f", "bestaudio[ext=m4a]/bestaudio",
+            *extra, yt_url,
+        ]
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                               text=True, encoding="utf-8", errors="replace", timeout=timeout)
+            if p.returncode == 0:
+                lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip().startswith("http")]
+                if lines:
+                    return lines[0]
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def extract_pcm_slice(stream_url, start_sec, dur_sec):
+    """스트림 URL에서 [start_sec, start_sec+dur_sec) 구간의 16kHz mono float32 PCM만 빠르게 추출"""
+    import imageio_ffmpeg
+
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ff, "-nostdin", "-loglevel", "error",
+        "-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{dur_sec:.2f}",
+        "-i", stream_url, "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1",
+    ]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=20)
+        if p.returncode == 0 and len(p.stdout) >= SR * 4:  # 최소 1초 이상
+            return numpy.frombuffer(p.stdout, dtype=numpy.float32).copy()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def download_audio(vid, lang, emit_prog=True):
     path = find_audio(vid)
     if path:
         return path
     import imageio_ffmpeg
 
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "-f", "bestaudio[ext=m4a]/bestaudio",
-        "--no-playlist", "--no-warnings", "--no-part",
-        "--newline", "--progress-template", "download:YTKO %(progress._percent_str)s",
-        "--js-runtimes", "node",
-        "--ffmpeg-location", imageio_ffmpeg.get_ffmpeg_exe(),
-        "-o", os.path.join(AUDIO_DIR, "%(id)s.%(ext)s"),
-        "https://www.youtube.com/watch?v=" + vid,
+    yt_url = "https://www.youtube.com/watch?v=" + vid
+    tmp_prefix = f"{vid}.tmp.{os.getpid()}."
+    tmp_tmpl = os.path.join(AUDIO_DIR, f"{tmp_prefix}%(ext)s")
+    ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+    # 1차: 빠른 android_vr 클라이언트 우선 시도 -> 실패 시 기존 기본(node) 호출로 최대 2회 폴백
+    strategies = [
+        ["--extractor-args", "youtube:player_client=android_vr"],
+        ["--js-runtimes", "node"],
+        ["--js-runtimes", "node"],
     ]
-    # stdin을 워커의 파이프와 분리 (물려받으면 하위 프로세스가 명령 스트림을 읽으며 멈출 수 있음)
-    for attempt in range(3):  # 유튜브가 가끔 일시적으로 403을 주므로 재시도
+    out = ""
+    final_path = None
+    for attempt, extra in enumerate(strategies):
+        # 이전 시도 잔여 임시 파일 정리
+        for leftover in glob.glob(os.path.join(AUDIO_DIR, tmp_prefix + "*")):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "-f", "bestaudio[ext=m4a]/bestaudio",
+            "--no-playlist", "--no-warnings", "--no-part",
+            "--newline", "--progress-template", "download:YTKO %(progress._percent_str)s",
+            *extra,
+            "--ffmpeg-location", ff_exe,
+            "-o", tmp_tmpl,
+            yt_url,
+        ]
+        # stdin을 워커의 파이프와 분리 (물려받으면 하위 프로세스가 명령 스트림을 읽으며 멈출 수 있음)
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              text=True, encoding="utf-8", errors="replace")
         out, last = "", 0.0
         for line in p.stdout:
             if line.startswith("YTKO "):
+                if not emit_prog:
+                    continue
                 try:
                     pct = float(line[5:].strip().rstrip("%"))
                 except ValueError:
@@ -1214,13 +1352,20 @@ def download_audio(vid, lang):
             p.wait(timeout=600)
         except subprocess.TimeoutExpired:
             p.kill()
-        path = find_audio(vid)
-        if p.returncode == 0 and path:
+        cand = [c for c in glob.glob(os.path.join(AUDIO_DIR, tmp_prefix + "*"))
+                if not c.endswith((".part", ".ytdl", ".temp"))]
+        if p.returncode == 0 and cand:
+            src = cand[0]
+            ext = os.path.splitext(src)[1] or ".m4a"
+            dst = os.path.join(AUDIO_DIR, vid + ext)
+            os.replace(src, dst)
+            final_path = dst
             break
-        time.sleep(3 * (attempt + 1))
-    if p.returncode != 0 or not path:
+        if attempt > 0:
+            time.sleep(2 * attempt)
+    if not final_path:
         raise RuntimeError("오디오 다운로드 실패: " + out.strip()[-400:])
-    return path
+    return final_path
 
 
 # ---------------- 자막 분할 ----------------
@@ -1367,22 +1512,115 @@ def run_pass(vid, job, a, b, lang):
 
 
 def run_job(vid, pos, lang, covered=()):
+    # 미지원 언어는 오디오 다운로드·모델 로드 전에 즉시 거절
+    if ENGINE == "transcribe2" and lang and lang not in T2_LANGS:
+        emit_status(vid, lang, "error", f"Transcribe 2: 이 언어({lang})를 지원하지 않음 — Whisper를 선택하세요")
+        return
+
+    global engine
     key = (vid, lang)
     job = jobs.get(key)
+    early_covered = []
+    slice_pcm_for_session = None
+
     if job is None:
-        emit_status(vid, lang, "downloading", "오디오 받는 중…")
-        audio = download_audio(vid, lang)  # 같은 영상의 다른 언어 작업과 오디오 파일은 공유
-        pcm = decode_audio(audio, sampling_rate=SR)  # 작업당 한 번만 해독 (21분 기준 약 1초, 80MB)
-        job = {"covered": [], "dur": len(pcm) / SR, "audio": audio, "pcm": pcm}
+        cached_audio = find_audio(vid)
+        full_res = {"audio": None, "pcm": None, "err": None}
+        full_done = threading.Event()
+        slice_res = {"pcm": None, "offset": 0.0}
+        slice_done = threading.Event()
+        any_ready = threading.Event()
+
+        def bg_full():
+            try:
+                audio = cached_audio or download_audio(vid, lang, emit_prog=True)
+                pcm = decode_audio(audio, sampling_rate=SR)
+                full_res["audio"] = audio
+                full_res["pcm"] = pcm
+            except Exception as e:  # noqa: BLE001
+                full_res["err"] = e
+            finally:
+                full_done.set()
+                any_ready.set()
+
+        def bg_slice():
+            try:
+                stream_url = resolve_stream_url(vid)
+                if stream_url:
+                    off = max(0.0, pos - SEEK_LEAD)
+                    spcm = extract_pcm_slice(stream_url, off, QUICK_SLICE_SEC)
+                    if spcm is not None:
+                        slice_res["pcm"] = spcm
+                        slice_res["offset"] = off
+            finally:
+                slice_done.set()
+                any_ready.set()
+
+        emit_status(vid, lang, "downloading", "오디오 준비 중…" if cached_audio else "오디오 받는 중…")
+        threading.Thread(target=bg_full, daemon=True).start()
+        use_slice = (not cached_audio) and ENGINE == "transcribe2"
+        if use_slice:
+            threading.Thread(target=bg_slice, daemon=True).start()
+        else:
+            slice_done.set()
+
+        # 모든 GPU 로드·추론은 동일한 메인 워커 스레드에서 수행 (오디오 다운로드와 병렬)
+        if engine is None:
+            emit_status(vid, lang, "loading", "음성 인식 모델 준비 중…")
+            engine = make_engine()
+        if hasattr(engine, "load"):
+            try:
+                engine.load()
+            except T2Error as f:
+                log(f.msg)
+                emit_status(vid, lang, "error", f.msg)
+                return
+
+        # 전체 오디오와 부분 슬라이스 중 먼저 끝난 쪽을 즉시 사용
+        any_ready.wait()
+        if not full_done.is_set() and slice_res["pcm"] is not None:
+            try:
+                emit_status(vid, lang, "transcribing", "받아쓰기 준비 중…", 0.01)
+                cues, end, detected, used = engine.transcribe_slice(
+                    slice_res["pcm"], slice_res["offset"], pos, lang
+                )
+                cov_s = round(pos, 2)
+                cov_e = round(max(pos, end), 2)
+                if cues:
+                    emit({"ev": "cues", "videoId": vid, "req": lang, "cues": cues,
+                          "lang": detected, "used": used, "cov": [cov_s, cov_e]})
+                if cov_e > cov_s:
+                    early_covered.append([cov_s, cov_e])
+                    pos = cov_e
+                slice_pcm_for_session = slice_res["pcm"]
+            except T2Error as f:
+                log(f.msg)
+                emit_status(vid, lang, "error", f.msg)
+                return
+            req = take_pending_for(vid, lang)
+            if req == "other":
+                return
+            if req is not None:
+                pos = req
+
+        # 나머지 구간을 위해 전체 오디오 다운로드·디코딩 완료 대기
+        full_done.wait()
+        if full_res["err"] is not None:
+            raise full_res["err"]
+        audio, pcm = full_res["audio"], full_res["pcm"]
+        if slice_pcm_for_session is not None and hasattr(engine, "carry_session"):
+            engine.carry_session(slice_pcm_for_session, pcm)
+        job = {"covered": early_covered, "dur": len(pcm) / SR, "audio": audio, "pcm": pcm}
         jobs[key] = job
         while len(jobs) > 3:
             jobs.pop(next(iter(jobs)))
+    else:
+        if engine is None:
+            emit_status(vid, lang, "loading", "음성 인식 모델 준비 중…")
+            engine = make_engine()
+
     # 다른 엔진이 이미 처리한 구간 (Transcribe 2 -> Whisper 대체 시 서버가 넘겨줌)은 다시 하지 않음
     job["covered"] += [[float(x), float(y)] for x, y in covered if y > x]
-    global engine
-    emit_status(vid, lang, "loading", "음성 인식 모델 준비 중…")
-    if engine is None:
-        engine = make_engine()
     while True:
         gap = next_gap(job["covered"], pos, job["dur"])
         if gap is None:
@@ -1391,11 +1629,7 @@ def run_job(vid, pos, lang, covered=()):
                 log(f"VRAM 최대: reserved {torch.cuda.max_memory_reserved() / 2**30:.2f}GB, "
                     f"allocated {torch.cuda.max_memory_allocated() / 2**30:.2f}GB")
             jobs.pop(key, None)
-            if not any(v == vid for v, _ in jobs):  # 같은 영상을 쓰는 작업이 없을 때만 오디오 삭제
-                try:
-                    os.remove(job["audio"])
-                except OSError:
-                    pass
+            prune_audio_cache(AUDIO_CACHE_MAX, active_vids={v for v, _ in jobs})
             return
         emit_progress(vid, lang, job)
         try:
@@ -1434,10 +1668,12 @@ def purge_old_audio():
     now = time.time()
     for p in glob.glob(os.path.join(AUDIO_DIR, "*")):
         try:
-            if now - os.path.getmtime(p) > 86400:
+            base = os.path.basename(p)
+            if ".tmp." in base or p.endswith((".part", ".ytdl", ".temp")) or now - os.path.getmtime(p) > 86400:
                 os.remove(p)
         except OSError:
             pass
+    prune_audio_cache(AUDIO_CACHE_MAX)
 
 
 def main():

@@ -113,15 +113,46 @@ ${JSON.stringify(input)}`;
 const codex = new CodexSession({ bin: CODEX_BIN, cwd: WORKDIR, model: MODEL, effort: EFFORT, log: (...a) => console.log(...a) });
 const holders = new Map(); // holder id -> { at: 마지막 신호 시각, translator: 그 탭이 고른 번역 엔진 }
 const HOLDER_TTL_MS = 3 * 60 * 1000; // 확장 프로그램은 1분마다 ping
+const STT_IDLE_MS = Math.max(0, Number(process.env.STT_IDLE_MS ?? 10 * 60 * 1000)); // 유휴 워커 유지 시간(기본 10분)
+const sttIdleTimers = new Map(); // engine -> setTimeout handle
 
-// 번역 버튼을 켠 탭 중 codex 를 쓰는 탭이 없으면 상주 codex 를 내리고,
-// 켠 탭이 하나도 없으면 음성 인식 워커(GPU 메모리)도 내림. 중단된 받아쓰기는 다시 켜면 이어서 진행.
-function releaseIfIdle() {
-  if (![...holders.values()].some((h) => h.translator === 'codex')) codex.stop();
-  if (holders.size) return;
-  for (const engine of [...sttProcs.keys()]) {
+function cancelIdleTimer(engine) {
+  const timer = sttIdleTimers.get(engine);
+  if (timer) {
+    clearTimeout(timer);
+    sttIdleTimers.delete(engine);
+  }
+}
+
+function scheduleIdleStop(engine) {
+  if (!sttProcs.has(engine)) return;
+  if (STT_IDLE_MS === 0) {
     console.log(`[stt:${engine}] 번역이 모두 꺼져 워커를 종료합니다`);
     stopWorker(engine);
+    return;
+  }
+  if (sttIdleTimers.has(engine)) return;
+  const timer = setTimeout(() => {
+    sttIdleTimers.delete(engine);
+    if (holders.size === 0 && sttProcs.has(engine)) {
+      console.log(`[stt:${engine}] 유휴 ${Math.round(STT_IDLE_MS / 1000)}초 경과로 워커를 종료합니다`);
+      stopWorker(engine);
+    }
+  }, STT_IDLE_MS);
+  timer.unref();
+  sttIdleTimers.set(engine, timer);
+}
+
+// 번역 버튼을 켠 탭 중 codex 를 쓰는 탭이 없으면 상주 codex 를 내리고,
+// 켠 탭이 하나도 없으면 음성 인식 워커는 STT_IDLE_MS(기본 10분) 유휴 뒤 GPU 메모리를 반환.
+function releaseIfIdle() {
+  if (![...holders.values()].some((h) => h.translator === 'codex')) codex.stop();
+  if (holders.size) {
+    for (const engine of [...sttIdleTimers.keys()]) cancelIdleTimer(engine);
+    return;
+  }
+  for (const engine of [...sttProcs.keys()]) {
+    scheduleIdleStop(engine);
   }
 }
 
@@ -418,6 +449,7 @@ function mergeSpans(spans) {
 
 // 워커를 일부러 끄는 경우(엔진 전환·유휴): 그 워커가 맡은 작업은 '중단'으로 끝나고, 다시 요청하면 이어서 처리
 function stopWorker(engine) {
+  cancelIdleTimer(engine);
   const w = sttProcs.get(engine);
   if (!w) return Promise.resolve();
   sttProcs.delete(engine);
@@ -436,6 +468,7 @@ function stopWorker(engine) {
 // 엔진 워커 (없으면 만듦). 다른 엔진 워커는 GPU 메모리를 비우려고 끄고, 그 종료를 기다린 뒤에 실행
 // (그 전에 보낸 명령은 queue 에 두었다가 실행 직후 보냄)
 function ensureSttWorker(engine) {
+  cancelIdleTimer(engine);
   if (sttProcs.has(engine)) return sttProcs.get(engine);
   if (!engineReady(engine)) return null;
   for (const other of [...sttProcs.keys()]) if (other !== engine) stopWorker(other);
@@ -703,6 +736,7 @@ server.listen(PORT, '127.0.0.1', () => {
 });
 process.on('exit', () => {
   codex.stop();
+  for (const engine of [...sttIdleTimers.keys()]) cancelIdleTimer(engine);
   for (const w of sttProcs.values()) try { if (w.proc) w.proc.kill(); } catch (_) {}
   try { fs.rmSync(WORKDIR, { recursive: true, force: true }); } catch (_) {}
 });

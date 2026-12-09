@@ -521,7 +521,11 @@
         }
         if (r.state === 'done' && s.sttSince >= r.total) s.sttDone = true;
       }
-      await new Promise((res) => setTimeout(res, 1500));
+      // 현재 재생 위치 주변 첫 자막을 아직 못 받았으면 250ms로 빠르게 폴링, 받기 시작한 뒤에는 1500ms 유지
+      const now = curTime();
+      const k = firstIndexAtOrAfter(s.cues, now - 3);
+      const hasNearCue = !!(s.cues[k] && s.cues[k].s < now + 30);
+      await new Promise((res) => setTimeout(res, !s.sttDone && !hasNearCue ? 250 : 1500));
     }
     s.sttPolling = false;
   }
