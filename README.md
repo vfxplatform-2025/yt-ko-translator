@@ -18,8 +18,45 @@
    이 GPU에서 받아쓰기·단어 정렬까지 되는지 검증합니다. GPU가 없거나 GPU 메모리가 10GB 미만이거나 설치·검증이 실패하면
    Transcribe 2 는 설치되지 않으니 **팝업의 음성 인식 모델에서 Whisper 를 고르세요** (기본 선택이 Transcribe 2 라 그대로면 음성 인식이 오류로 끝남).
    다시 실행(갱신)할 때는 새 환경을 따로 만들어 검증이 통과해야 바꾸므로, 갱신이 실패해도 기존 Transcribe 2 환경은 그대로 남습니다.
-3. 실행: `host\start.bat` (창을 띄워 둠)
+   설치가 끝나면 자동으로 `host\start.bat` 을 호출해 로그온 작업을 등록하고 호스트를 창 없이 시작합니다.
+3. 실행: `host\start.bat` — 로그온 작업으로 등록하고 창 없이 바로 시작합니다.
+   그 뒤로는 로그인할 때마다 자동으로 실행됩니다 (아래 "Windows 자동 실행"). 창을 띄워 직접 쓰려면 `host\start.bat --foreground`
 - Haas/Qwen/Nemotron 은 Linux 전용입니다. Linux 에서 고른 모델 설정이 동기화돼 오면 Windows 에서는 "이 PC에 설치되지 않은 엔진" 오류가 나므로 팝업에서 다른 엔진을 고르세요 (다른 엔진으로 대신 받아쓰지 않음).
+
+## Windows 자동 실행 (로그온 작업)
+`host\start.bat` 을 처음 실행하면 작업 스케줄러에 현재 사용자의 로그온 작업 `\yt-ko-translator\host-<사용자 이름>` 을 등록하고
+바로 시작한 뒤 호스트 연결(/health)을 확인해 보여 줍니다. 관리자 권한은 필요 없습니다.
+- 작업 설정: 로그온 시 같은 사용자 권한(제한된 권한)으로 실행, 배터리에서도 실행, 실행 시간 제한 없음, 중복 실행 안 함.
+  창 없이 실행하려고 `wscript.exe` + `host\service\run-hidden.wsf`(JScript, VBScript 아님)로 `node host\service\run-host.js` 를 띄웁니다.
+  등록할 때 이 PC의 node 절대경로와 이 폴더 경로를 기록합니다 (폴더 경로에 한글·공백이 있어도 됩니다).
+- 재시작은 `run-host.js` 한 곳에서만 합니다: 서버가 비정상 종료하면 1분 뒤 다시 띄우고(10분 안에 3번까지), 그래도 안 되면 작업이 서버의 종료 코드로 끝납니다.
+  작업의 "실패 시 다시 시작" 설정은 쓰지 않습니다(횟수가 겹치지 않게). 작업 스케줄러는 0이 아닌 종료 코드로 끝난 작업을 다시 실행하지 않으므로, 그 뒤에는 `start.bat` 이나 다음 로그인 때 다시 시작됩니다.
+- 실행기 쪽이 예기치 않게 끝난 경우: `run-host.js` 가 끝나면 서버도 함께 끝나고 자동으로 다시 켜지지 않습니다(작업 상태는 "준비", 다음 `start.bat`·로그인 때 시작).
+  `wscript.exe` 만 끝나면 `run-host.js` 와 서버는 계속 동작하고 작업 상태만 "준비"로 보입니다(`restart-service.bat` 으로 정리됨).
+- restart/uninstall 은 `host\service\state.json` 에 기록된 실행의 프로세스만 끕니다(명령줄 경로와 생성 시각까지 맞아야 함). 끄지 못하면 다음 단계(새로 시작·작업 제거)로 넘어가지 않고 오류로 끝납니다.
+- 로그: `host\host.log` (2MB 를 넘으면 `host.log.1` 로 돌림)
+- 이미 등록돼 있으면 `start.bat` 은 작업을 다시 등록하지 않고, 꺼져 있으면 시작하고 떠 있으면 알려 줍니다.
+  작업 스케줄러에서 작업이나 로그온 트리거를 꺼 두었으면 그대로 둡니다.
+
+| 하고 싶은 것 | 실행 |
+|---|---|
+| 상태 확인 (작업 상태 + 호스트 연결 + 로그 위치) | `host\start.bat --status` |
+| `git pull` 로 업데이트한 뒤 새 코드로 다시 시작 | `host\restart-service.bat` |
+| 설치 폴더를 옮겼거나 node 를 다시 설치함 | 새 폴더에서 `host\start.bat --reinstall` |
+| 자동 실행 해제 | `host\uninstall-service.bat` (그 뒤 수동 실행: `host\start.bat --foreground`) |
+| 등록 없이 예전처럼 창에서 실행 | `host\start.bat --foreground` |
+
+- 상태 확인에서 "작업 마지막 결과"는 0 = 정상, 267009 = 실행 중, 10 = 포트 충돌(다른 프로그램), 12 = 옛 버전 호스트가 포트를 씀,
+  13 = 서버를 실행하지 못함(node·폴더 확인 후 `--reinstall`), 그 밖의 값 = 서버가 반복해서 비정상 종료(로그 확인)입니다.
+- restart/uninstall 은 이 작업이 띄운 호스트(와 그 자식 codex·음성 인식 프로세스)만 끕니다. `--foreground` 로 띄운 호스트나 다른 프로그램은 건드리지 않습니다.
+- 17891 포트를 누가 쓰는지 구분하기 (아무것도 끄지 않고 확인만):
+  1. `host\start.bat --status` — "호스트 실행 중 (작업이 띄움)"이면 로그온 작업의 호스트,
+     "작업 밖에서 띄운 호스트(pid N)"이면 이 앱의 수동 호스트(`--foreground` 등)를 재사용하는 중, "포트 충돌"이면 다른 프로그램입니다.
+  2. 실행 경로까지 보려면 PowerShell:
+     `Get-NetTCPConnection -LocalPort 17891 -State Listen | % { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)" } | select ProcessId,ParentProcessId,CommandLine`
+     — `node ... server.js` 이고 부모가 `host\service\run-host.js` 를 실행하는 node 이면 로그온 작업, 부모가 cmd(`start.bat --foreground`)이면 수동 호스트,
+     그 밖의 프로그램이면 충돌입니다. (`node host\service\hostcheck.js` 는 그 포트가 이 앱의 호환 버전인지 `ours/foreign/incompatible/down` 으로 알려 줍니다.)
+- 아래 "환경변수"를 쓰려면 사용자 환경 변수로 설정(`setx 이름 값`)한 뒤 다시 로그인하거나 `restart-service.bat` 을 실행하세요.
 
 ## 사용
 1. 호스트 실행 (Windows: 위 참고 / Linux: 아래 참고)

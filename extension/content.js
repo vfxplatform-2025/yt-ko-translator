@@ -109,7 +109,7 @@
     document.getElementById('ytko-btn')?.remove();
   }
 
-  const HOST_DOWN = '번역 호스트에 연결할 수 없습니다 (Linux: systemctl --user status yt-ko / Windows: start.bat)';
+  const HOST_DOWN = '번역 호스트에 연결할 수 없습니다 (Windows: host\\start.bat 실행 시 시작 및 자동 실행 등록 / Linux: systemctl --user status yt-ko)';
   // 연결이 끊겼으면 정리(retire -> stop 으로 s.dead)하고 실패를 돌려줌. 호출자는 기존 s.dead 검사로 멈춘다.
   const send = async (msg) => {
     try {

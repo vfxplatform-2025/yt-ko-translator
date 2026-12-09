@@ -6,3 +6,6 @@ host/node_modules/
 __pycache__/
 *.pyc
 host/engines/
+host/host.log.1
+host/service/state.json
+host/service/stop.flag

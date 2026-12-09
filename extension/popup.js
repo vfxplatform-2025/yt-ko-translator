@@ -75,10 +75,14 @@ $('fontSize').oninput = (e) => {
 };
 
 let hostOk = false;
+let hostChecked = false;
+let lastTabInfo = undefined;
+const HOST_DOWN_HINT = 'Windows: host\\start.bat 실행(호스트 시작·자동 실행 등록) / Linux: systemctl --user status yt-ko';
 function checkHost() {
   if (hostOk) return; // 연결 확인되면 더 묻지 않음 (꺼져 있을 때만 다시 확인)
   chrome.runtime.sendMessage({ type: 'health' }, (r) => {
     void chrome.runtime.lastError;
+    hostChecked = true;
     hostOk = !!(r && r.ok);
     const el = $('host');
     el.classList.remove('ok', 'bad');
@@ -107,9 +111,10 @@ function checkHost() {
       mark($('translator'), r.translators, (v) => v.split('-')[0], true);
     } else {
       $('hostText').textContent = '호스트 꺼짐';
-      el.title = 'Linux: systemctl --user status yt-ko / Windows: start.bat';
+      el.title = HOST_DOWN_HINT;
       el.classList.add('bad');
     }
+    if (lastTabInfo !== undefined) render(lastTabInfo);
   });
 }
 checkHost();
@@ -126,25 +131,27 @@ const meta = (text) => `<div class="meta">${esc(text)}</div>`;
 const bar = (pct, dim) => `<div class="bar${dim ? ' dim' : ''}"><i style="width:${pct}%"></i></div>`;
 
 function render(r) {
+  lastTabInfo = r;
   const el = $('now');
+  const hostDownNote = hostChecked && !hostOk ? note(`호스트 꺼짐 — ${HOST_DOWN_HINT}`, 'bad') : '';
   if (!r) {
-    el.innerHTML = `${badge('유튜브 영상 탭이 아닙니다', 'idle')}${meta('유튜브 탭을 열거나 새로고침하세요')}`;
+    el.innerHTML = `${badge('유튜브 영상 탭이 아닙니다', 'idle')}${meta('유튜브 탭을 열거나 새로고침하세요')}${hostDownNote}`;
     return;
   }
   if (!r.enabled) {
-    el.innerHTML = `${badge('번역 기능이 꺼져 있습니다', 'idle')}${meta('아래 "번역 기능 사용" 스위치를 켜세요')}`;
+    el.innerHTML = `${badge('번역 기능이 꺼져 있습니다', 'idle')}${meta('아래 "번역 기능 사용" 스위치를 켜세요')}${hostDownNote}`;
     return;
   }
   if (!r.onWatch) {
-    el.innerHTML = `${badge('재생 중인 영상이 없습니다', 'idle')}`;
+    el.innerHTML = `${badge('재생 중인 영상이 없습니다', 'idle')}${hostDownNote}`;
     return;
   }
   if (!r.active) {
-    el.innerHTML = `${badge('번역 꺼짐', 'idle')}${meta('영상 플레이어 아래쪽 번역(AICC) 버튼을 눌러 켜세요')}`;
+    el.innerHTML = `${badge('번역 꺼짐', 'idle')}${meta('영상 플레이어 아래쪽 번역(AICC) 버튼을 눌러 켜세요')}${hostDownNote}`;
     return;
   }
   if (!r.info) {
-    el.innerHTML = `${badge('자막 확인 중…', 'idle')}`;
+    el.innerHTML = `${badge('자막 확인 중…', 'idle')}${hostDownNote}`;
     return;
   }
   const i = r.info;
@@ -231,6 +238,7 @@ function render(r) {
   if (i.sourceMissing) out.push(note(`지정한 ${langName(i.source)} 자막이 없어 자동 선택했습니다`, 'warn'));
   if (i.state === 'same') out.push(note('원문이 이미 번역 언어라 번역하지 않습니다', 'ok'));
   else if (isErr) out.push(note(i.state, 'bad'));
+  if (hostDownNote && !(isErr && String(i.state || '').includes('호스트'))) out.push(hostDownNote);
 
   // 진단 정보 (문제 생기면 이 줄을 캡처)
   if (i.debug) {

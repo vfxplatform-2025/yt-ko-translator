@@ -2,10 +2,13 @@
 rem Windows 최초 설치 스크립트 (setup.sh 와 같은 일).
 rem 하는 일: 필수 프로그램 확인 -> uv 설치(사용자 영역) -> host\.venv 생성(Python 3.12) -> yt-dlp, faster-whisper 등 설치
 rem          -> NVIDIA GPU 가 있으면 기본 음성 인식 Cohere Transcribe 2 (host\engines\transcribe2\.venv, 별도 환경)
+rem          -> host\start.bat 호출로 로그온 작업 등록 및 창 없는 호스트 시작
 rem Transcribe 2 설치·검증에 실패해도 Whisper 는 그대로 설치됩니다 (팝업에서 Whisper 를 고르면 사용).
+rem 시험용 환경 변수: YTKO_SETUP_SKIP_DEPS=1 (의존성 설치를 건너뛰고 자동 실행 등록 단계만 확인), YTKO_NOPAUSE=1
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
+if "%YTKO_SETUP_SKIP_DEPS%"=="1" goto :t2done
 
 echo == 1) 필수 프로그램 확인 ==
 set MISSING=
@@ -23,7 +26,7 @@ if not defined HAVE_TR (
 if defined MISSING (
   echo.
   echo 위 항목을 먼저 설치한 뒤 이 스크립트를 다시 실행하세요.
-  pause
+  if not "%YTKO_NOPAUSE%"=="1" pause
   exit /b 1
 )
 
@@ -91,11 +94,27 @@ if exist "%T2DIR%\.venv\Scripts\python.exe" (
 )
 :t2done
 echo.
-echo 완료. start.bat 로 호스트를 실행하세요.
-pause
-exit /b 0
+echo [완료] 의존성 설치가 끝났습니다.
+echo.
+echo == 6) 자동 실행 등록 및 호스트 시작 ==
+set "PREV_NOPAUSE=%YTKO_NOPAUSE%"
+set "YTKO_NOPAUSE=1"
+call "%~dp0start.bat"
+set "START_RC=%ERRORLEVEL%"
+set "YTKO_NOPAUSE=%PREV_NOPAUSE%"
+echo.
+if "%START_RC%"=="0" (
+  echo [완료] 자동 실행 등록 및 호스트 시작이 끝났습니다.
+) else (
+  echo [안내] 의존성 설치 자체는 완료되었습니다.
+  echo [경고] 자동 실행 등록 또는 호스트 시작에 실패했습니다 ^(종료 코드 %START_RC%^).
+  echo        지금 바로 수동으로 실행하려면: host\start.bat --foreground
+  echo        문제를 해결한 뒤 자동 실행을 다시 시도하려면: host\start.bat
+)
+if not "%YTKO_NOPAUSE%"=="1" pause
+exit /b %START_RC%
 
 :fail
 echo 설치 중 오류가 났습니다. 위 메시지를 확인하세요.
-pause
+if not "%YTKO_NOPAUSE%"=="1" pause
 exit /b 1

@@ -17,6 +17,10 @@ const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 3);
 const TIMEOUT_MS = 120000;
 const WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-ko-'));
+// /health 의 앱 식별·호환 버전. 서비스 실행기(service/run-host.js)·설치 스크립트가 이 포트를 쓰는 프로그램이 이 호스트인지 확인할 때 씀.
+// 확장과 주고받는 API 를 호환되지 않게 바꾸면 HOST_API 를 올리고 service/hostcheck.js 의 API_MIN 도 맞출 것
+const APP_ID = 'yt-ko-translator';
+const HOST_API = 1;
 
 // 동시 번역 수 제한. 재생 위치 가까운 요청(urgent)은 대기열 맨 앞에 서고, 한도가 차 있어도 한 칸 더 씀
 // (먼 구간 30줄 번역이 칸을 다 차지하고 있어도 시간 이동 직후의 자막이 기다리지 않도록)
@@ -656,7 +660,7 @@ const server = http.createServer((req, res) => {
     return send(res, 403, { error: 'forbidden origin' });
   }
   if (req.method === 'GET' && req.url === '/health') {
-    return send(res, 200, { ok: true, stt: engineReady(FALLBACK_ENGINE), engines: readyEngines(), defaultEngine: DEFAULT_ENGINE, translators: readyTranslators(), codex: codex.running });
+    return send(res, 200, { ok: true, app: APP_ID, api: HOST_API, pid: process.pid, stt: engineReady(FALLBACK_ENGINE), engines: readyEngines(), defaultEngine: DEFAULT_ENGINE, translators: readyTranslators(), codex: codex.running });
   }
   if (req.method === 'GET' && req.url.startsWith('/stt/poll')) {
     const u = new URL(req.url, 'http://127.0.0.1');
@@ -731,6 +735,12 @@ const ROUTES = {
   },
 };
 
+server.on('error', (e) => {
+  // 이미 다른 호스트(수동 실행·로그온 작업·systemd)가 떠 있으면 끝냄. 로그온 작업의 실행기는 그쪽 /health 로 판단함
+  if (e.code === 'EADDRINUSE') console.error(`포트 ${PORT} 를 이미 다른 프로세스가 쓰고 있어 종료합니다`);
+  else console.error('[서버 오류]', e.message);
+  process.exit(1);
+});
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`yt-ko 호스트 실행 중: http://127.0.0.1:${PORT}  (codex 모델: ${MODEL || '기본'})`);
 });
