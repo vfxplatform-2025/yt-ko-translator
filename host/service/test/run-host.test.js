@@ -86,6 +86,13 @@ test('호스트를 띄우고 기다림, 비정상 종료면 재시작, 중지 �
   const dir = makeHost('restart');
   const w = startWrapper(dir);
   const h1 = await waitFor(async () => { const h = await health(); return h && h.app === 'yt-ko-translator' && h; });
+  assert.strictEqual(h1.ok, true);
+  assert.strictEqual(h1.api, 1);
+  assert.strictEqual(typeof h1.stt, 'boolean');
+  assert.ok(h1.engines && typeof h1.engines === 'object');
+  assert.strictEqual(typeof h1.defaultEngine, 'string');
+  assert.ok(h1.translators && typeof h1.translators === 'object');
+  assert.strictEqual(typeof h1.codex, 'boolean');
   const st = readState(dir);
   assert.strictEqual(st.wrapperPid, w.pid);
   assert.strictEqual(st.serverPid, h1.pid);

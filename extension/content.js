@@ -35,24 +35,37 @@
   let statusEl = null;
 
   // ---------- 설정 ----------
-  chrome.storage.sync.get(settings, (s) => {
-    settings = { ...settings, ...s };
+  let rawSettings = {};
+  function syncSettings(raw) {
+    rawSettings = { ...(raw || {}) };
+    settings = { ...YTKO_DEFAULTS, ...rawSettings, sttMode: resolveSttMode(rawSettings) };
+  }
+  chrome.storage.sync.get(null, (raw) => {
+    syncSettings(raw);
     applySettings();
   });
   // 이 설정이 바뀌면 번역을 새로 시작. 그중 KEEP_SHOWN_KEYS 만 바뀐 경우는 기존 번역을 임시로 계속 표시
-  const RESTART_KEYS = ['sttEnabled', 'preferStt', 'sttEngine', 'translator', 'style', 'sourceLang', 'targetLang'];
+  const RESTART_KEYS = ['sttMode', 'sttEnabled', 'preferStt', 'stt', 'sttEngine', 'translator', 'style', 'translationCache', 'sourceLang', 'targetLang'];
   const KEEP_SHOWN_KEYS = ['translator', 'style'];
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
-    for (const k in changes) settings[k] = changes[k].newValue;
+    const nextRaw = { ...rawSettings };
+    for (const k in changes) {
+      if (changes[k].newValue === undefined) delete nextRaw[k];
+      else nextRaw[k] = changes[k].newValue;
+    }
+    if (('sttEnabled' in changes || 'preferStt' in changes || 'stt' in changes) && !('sttMode' in changes)) {
+      delete nextRaw.sttMode;
+    }
+    syncSettings(nextRaw);
     applySettings();
     lastShown = null;
     if ('enabled' in changes && !settings.enabled) setActive(false);
     else if (active && RESTART_KEYS.some((k) => k in changes)) {
       // 번역 엔진을 바꾸면 호스트에 알림 (codex 면 미리 띄우고, Claude 면 상주 codex 를 내림)
       if ('translator' in changes) send({ type: 'session', action: 'start', id: sessionId, translator: settings.translator });
-      // 말투·번역 엔진만 바뀌었으면 원문이 같으므로, 새 번역이 올 때까지 지금 번역을 그대로 보여줌
-      const keep = RESTART_KEYS.every((k) => !(k in changes) || KEEP_SHOWN_KEYS.includes(k));
+      // 말투·번역 엔진만 바뀌었으면 원문이 같으므로, 새 번역이 올 때까지 지금 번역을 그대로 보여줌 (치명적 오류 상태 제외)
+      const keep = !st?.fatal && RESTART_KEYS.every((k) => !(k in changes) || KEEP_SHOWN_KEYS.includes(k));
       start(keep ? currentTranslations() : null);
     }
     ensureButton();
@@ -96,7 +109,7 @@
     document.getElementById('ytko-btn')?.remove();
   }
 
-  const HOST_DOWN = '번역 호스트에 연결할 수 없습니다 (Linux: systemctl --user status yt-ko / Windows: start.bat)';
+  const HOST_DOWN = '번역 호스트에 연결할 수 없습니다 (Windows: host\\start.bat 실행 시 시작 및 자동 실행 등록 / Linux: systemctl --user status yt-ko)';
   // 연결이 끊겼으면 정리(retire -> stop 으로 s.dead)하고 실패를 돌려줌. 호출자는 기존 s.dead 검사로 멈춘다.
   const send = async (msg) => {
     try {
@@ -125,6 +138,9 @@
   };
   const curTime = () => getVideo()?.currentTime ?? 0;
   const keyOf = (c) => Math.round(c.s * 10);
+  // 번역 캐시 키: 엔진마다 원문 키가 따로(stt-<엔진>-<언어>)라 다른 엔진의 같은 시각 번역은 섞이지 않음.
+  // 혹시 고른 엔진이 아닌 워커가 받아쓴 줄(c.u)이 오면 엔진 이름을 붙여 따로 둠 (지금은 다른 엔진으로 대신하지 않으므로 방어용)
+  const tkeyOf = (s, c) => (c.u && c.u !== s.srcEngine && s.mode === 'stt' ? `${c.u}:` : '') + keyOf(c);
 
   function ensureOverlay() {
     const player = getPlayerEl();
@@ -222,12 +238,12 @@
       const k = keyOf(c);
       if (s.keys.has(k) || !c.o) continue;
       s.keys.add(k);
-      const cue = { s: c.s, e: c.e, o: c.o, l: c.l || '', t: null, state: 0, tries: 0 };
+      const cue = { s: c.s, e: c.e, o: c.o, l: c.l || '', u: c.u || '', t: null, state: 0, tries: 0 };
       if (TAG_ONLY.test(c.o)) {
         setDone(cue, '♪');
         cue.tag = true;
       } else if (passLine(s, cue)) setDone(cue, c.o);
-      else if (s.tcache[k]) setDone(cue, s.tcache[k]);
+      else if (s.useCache && s.tcache[tkeyOf(s, cue)]) setDone(cue, s.tcache[tkeyOf(s, cue)]);
       else if (s.carry?.has(k)) cue.old = s.carry.get(k); // 새 번역이 올 때까지 보여줄 이전 번역
       s.cues.push(cue);
       added++;
@@ -268,6 +284,7 @@
   let saveTimer = null;
   let savePending = null;
   function saveCache(s) {
+    if (!s || !s.useCache) return;
     savePending = s;
     if (!saveTimer) saveTimer = setTimeout(flushCache, 5000);
   }
@@ -276,18 +293,72 @@
     saveTimer = null;
     const s = savePending;
     savePending = null;
-    if (s && alive()) chrome.storage.local.set({ [cacheKey(s)]: { m: s.tcache, at: Date.now() } });
+    if (s && s.useCache && alive()) chrome.storage.local.set({ [cacheKey(s)]: { m: s.tcache, at: Date.now() } });
+  }
+
+  // 번역기 한도 초과·인증 오류·실행 불가 등 치명적 오류: 재시도 없이 즉시 차단하고 오버레이/상태바/팝업에 표시
+  function isFatalTranslatorRes(res) {
+    return !!(res && (res.fatal || res.code === 'quota_exceeded' || res.code === 'auth_error' || res.code === 'translator_unavailable'));
+  }
+  function abortTranslator(s, res) {
+    if (s.dead || s !== st) return;
+    const reason = (res && res.error) || '번역기 오류';
+    const guide = res && res.code === 'quota_exceeded'
+      ? '팝업에서 번역 엔진을 변경하거나 한도 해제 후 다시 켜세요'
+      : '팝업에서 번역 엔진을 변경하거나 로그인 상태를 확인하세요';
+    const full = `번역 중단: ${reason} — ${guide}`;
+    s.fatal = full;
+    s.fatalCode = (res && res.code) || 'translator_error';
+    s.fatalTranslator = (res && res.translator) || s.translator;
+    s.hostErr = '';
+    s.timers.forEach(clearInterval);
+    s.timers = [];
+    s.sttDone = true;
+    lastShown = null;
+    showStatus(full, true);
+    if (ensureOverlay()) {
+      overlay.textContent = '';
+      const line = document.createElement('div');
+      line.className = 'ytko-line ytko-err-line';
+      line.textContent = full;
+      overlay.appendChild(line);
+    }
   }
 
   // ---------- 시작/정지 ----------
-  // 원문을 정하고 그 원문의 번역 캐시를 불러옴. 그 사이 영상이 바뀌었으면 false
+  // 원문을 정하고 번역 캐시 사용(또는 STT 시작 전) 시 한도 확인 후 캐시를 불러옴. 그 사이 영상이 바뀌었거나 차단되면 false
   async function useSource(s, srcKey, srcLang) {
     s.srcKey = srcKey;
     s.srcLang = srcLang;
-    s.tcache = await loadCache(s);
+    if (!s.useCache && s.mode !== 'stt') {
+      s.tcache = {};
+      return st === s;
+    }
+    showStatus('번역기 상태 확인 중…', false, 'busy');
+    const chk = await send({ type: 'translator-check', translator: s.translator });
+    if (st !== s) return false;
+    if (!chk.ok) {
+      if (isFatalTranslatorRes(chk)) {
+        abortTranslator(s, chk);
+        return false;
+      }
+      if (chk.unreachable) {
+        s.fatal = HOST_DOWN;
+        showStatus(s.fatal, true);
+        return false;
+      }
+      // 일시적 프로브 실패면 캐시를 띄우지 않고 실제 번역 경로로 진행
+      s.tcache = {};
+      return st === s;
+    }
+    s.tcache = s.useCache ? await loadCache(s) : {};
     return st === s;
   }
-  const requestStt = (s, at) => send({ type: 'stt-start', videoId: s.videoId, from: Math.max(0, at - 5), lang: s.sttLang, engine: s.sttEngine });
+  function requestStt(s, at) {
+    // Transcribe 2 워커가 실제 탐색 시각을 기준으로 앞 문맥을 읽고 겹치는 줄을 자릅니다.
+    const from = Math.max(0, s.sttEngine === 'transcribe2' ? at : at - 5);
+    return send({ type: 'stt-start', videoId: s.videoId, from, lang: s.sttLang, engine: s.sttEngine });
+  }
 
   // 지금 영상의 번역 결과 (자막 시각 키 -> 번역문). 말투·엔진을 바꿀 때 새 번역이 올 때까지 임시로 표시
   function currentTranslations() {
@@ -304,11 +375,11 @@
     const target = settings.targetLang || 'ko';
     const style = settings.style || 'natural';
     const s = {
-      videoId, source, target, translator: settings.translator || 'codex', style, restyle: style !== 'natural', carry,
+      videoId, source, target, translator: settings.translator || 'codex', style, restyle: style !== 'natural', useCache: !!settings.translationCache, carry,
       cues: [], keys: new Set(), tcache: {}, running: 0, timers: [], dead: false,
       title: '', channel: '', lastTime: 0, mode: 'captions', srcKey: '', srcLang: '', asr: false, // asr: 원문이 받아쓰기(자동 생성 자막·음성 인식)
-      sttLang: '', sttEngine: settings.sttEngine || 'whisper', sttSince: 0, sttDone: false, sttMsg: '', sttState: '', sttProg: null, sttPolling: false, lastSeekStart: 0,
-      fatal: '', hostErr: '', blockedUntil: 0,
+      sttLang: '', sttEngine: settings.sttEngine || YTKO_DEFAULTS.sttEngine, sttSince: 0, sttDone: false, sttMsg: '', sttState: '', sttProg: null, sttPolling: false, lastSeekStart: 0,
+      fatal: '', fatalCode: '', fatalTranslator: '', hostErr: '', blockedUntil: 0,
       stats: { sent: 0, lastErr: '' },
       // 팝업에 보여줄 정보
       info: { videoId, source, target, state: 'loading' },
@@ -318,15 +389,18 @@
       setTimeout(() => st === s && start(carry), 800);
       return;
     }
-    showStatus('자막 불러오는 중…', false, 'busy');
+    const sttMode = resolveSttMode(rawSettings);
+    const forceStt = sttMode === 'always';
+    const allowStt = sttMode !== 'off';
+    showStatus(forceStt ? '음성 인식 준비 중…' : '자막 불러오는 중…', false, 'busy');
     let cap;
     try {
-      cap = await mainCall('getCaptions', { videoId, source, target, restyle: s.restyle });
+      cap = await mainCall('getCaptions', { videoId, source, target, restyle: s.restyle, metaOnly: forceStt });
     } catch (e) {
       if (st !== s) return;
-      // 자막 트랙은 있는데 데이터를 못 받은 경우(유튜브 차단 등) -> 음성 인식으로 대체
-      if (settings.sttEnabled) {
-        cap = { none: true, captionError: e.message };
+      // 자막 트랙은 있는데 데이터를 못 받은 경우(유튜브 차단 등) -> 음성 인식 허용 시 대체
+      if (allowStt) {
+        cap = { none: true, captionError: forceStt ? '' : e.message };
       } else {
         s.info.state = `자막 오류: ${e.message}`;
         return showStatus(s.info.state, true);
@@ -337,17 +411,9 @@
     s.channel = cap.channel;
     s.info.tracks = cap.tracks || [];
     s.info.sourceMissing = !!cap.sourceMissing;
-    // 유튜브 자동 생성 자막뿐이면, 설정에 따라 음성 인식(Whisper)을 대신 사용
-    if (!cap.none && !cap.skip && cap.kind === 'asr' && settings.preferStt && settings.sttEnabled) {
-      cap = { ...cap, none: true, viaPrefer: true };
-    }
-    // 제목은 번역 언어인데 자막은 다른 언어의 자동 생성 자막뿐이면 번역 언어 내레이션이 섞인 영상일 가능성이 큼
-    // (예: 한국 채널이 일본 영상에 한국어 설명을 붙인 숏츠). 자동 자막은 한 언어로만 받아써서 섞인 부분이 깨지므로,
-    // 원문 언어가 자동 감지면 말소리 덩어리마다 언어를 감지하는 음성 인식을 대신 사용
-    if (!cap.none && !cap.skip && settings.sttEnabled && source === 'auto' && cap.kind === 'asr' &&
-        (cap.tracks || []).every((t) => t.kind === 'asr') && baseLang(cap.lang) !== baseLang(target) &&
-        scriptLang(cap.title) === baseLang(target)) {
-      cap = { ...cap, none: true, viaMixed: true };
+    // 2번 스위치(모델 사용하여 음성 인식): 정식·자동 자막 여부와 관계없이 무조건 AI 음성 인식 사용
+    if (forceStt) {
+      cap = { ...cap, none: true, skip: '', viaForceStt: true };
     }
     const capInfo = (state) => Object.assign(s.info, { mode: 'captions', lang: cap.lang, kind: cap.kind, state });
     if (cap.skip === 'same') {
@@ -358,9 +424,8 @@
     if (cap.none) {
       s.info.mode = 'stt';
       s.info.captionError = cap.captionError || '';
-      s.info.viaPrefer = !!cap.viaPrefer;
-      s.info.viaMixed = !!cap.viaMixed;
-      if (!settings.sttEnabled) {
+      s.info.viaForceStt = !!cap.viaForceStt;
+      if (!allowStt) {
         s.info.state = '자막 없음 (음성 인식 꺼짐)';
         return showStatus('이 영상에는 자막이 없습니다 (음성 인식이 꺼져 있음)', true);
       }
@@ -368,11 +433,12 @@
       s.asr = true;
       s.sttLang = source !== 'auto' ? baseLang(source) : ''; // '' = Whisper 자동 감지
       s.info.engine = s.sttEngine;
-      if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}`, s.sttLang))) return;
+      s.srcEngine = s.sttEngine; // 번역 캐시가 속한 요청 엔진
+      const cacheVersion = s.sttEngine === 'transcribe2' ? '.turns4' : '';
+      if (!(await useSource(s, `stt-${s.sttEngine}-${s.sttLang || 'auto'}${cacheVersion}`, s.sttLang))) return;
       const r = await requestStt(s, curTime());
       if (st !== s) return;
-      // 고른 엔진이 이 PC에 설치되지 않았으면 호스트가 Whisper 로 대신함 (설정은 PC 사이에 동기화되므로)
-      if (r.ok && r.engine && r.engine !== s.sttEngine) s.sttEngine = s.info.engine = r.engine;
+      // 고른 엔진만 씀 (미설치·실패면 호스트가 사유와 함께 오류로 끝냄. 설정은 바꾸지 않음)
       if (!r.ok) {
         s.fatal = r.unreachable ? HOST_DOWN : `음성 인식 오류: ${r.error}`;
         showStatus(s.fatal, true);
@@ -448,12 +514,18 @@
           pump(s);
         }
         if (r.state === 'error') {
+          // 받은 자막과 since 는 그대로. 다시 켜거나 다른 위치로 이동하면 같은 엔진으로 이어서 다시 시도
           s.fatal = `음성 인식 오류: ${r.msg}`;
+          s.sttErr = true;
           break;
         }
         if (r.state === 'done' && s.sttSince >= r.total) s.sttDone = true;
       }
-      await new Promise((res) => setTimeout(res, 1500));
+      // 현재 재생 위치 주변 첫 자막을 아직 못 받았으면 250ms로 빠르게 폴링, 받기 시작한 뒤에는 1500ms 유지
+      const now = curTime();
+      const k = firstIndexAtOrAfter(s.cues, now - 3);
+      const hasNearCue = !!(s.cues[k] && s.cues[k].s < now + 30);
+      await new Promise((res) => setTimeout(res, !s.sttDone && !hasNearCue ? 250 : 1500));
     }
     s.sttPolling = false;
   }
@@ -474,7 +546,7 @@
   const lastStartedAt = (cues, t) => firstIndexAtOrAfter(cues, t + 1e-6) - 1;
 
   function pump(s) {
-    if (s.dead || s !== st) return;
+    if (s.dead || s !== st || s.fatalCode) return;
     const now = curTime();
     refreshStatus(s, now);
     if (Date.now() < s.blockedUntil) return;
@@ -558,7 +630,7 @@
     const sourceLang = langs.size === 1 ? [...langs][0] : '';
     const res = await send({ type: 'translate', body: { title: s.title, channel: s.channel, lines, context, followingContext, sourceLang, targetLang: s.target, translator: s.translator, style: s.style, asr: s.asr, urgent } });
     s.running--;
-    if (s.dead || s !== st) return;
+    if (s.dead || s !== st || s.fatalCode) return;
     if (res.ok) {
       s.hostErr = '';
       const got = new Set();
@@ -566,7 +638,7 @@
         const c = batch[l.i];
         if (c && l.t) {
           setDone(c, l.t);
-          if (!s.asr || res.asrContextVersion === 4) s.tcache[keyOf(c)] = l.t;
+          if (s.useCache && (!s.asr || res.asrContextVersion === 4)) s.tcache[tkeyOf(s, c)] = l.t;
           got.add(l.i);
         }
       }
@@ -575,6 +647,9 @@
       });
       saveCache(s);
       pump(s);
+    } else if (isFatalTranslatorRes(res)) {
+      s.stats.lastErr = res.error || '번역 중단';
+      abortTranslator(s, res);
     } else {
       s.stats.lastErr = res.error || '알 수 없음';
       batch.forEach(failCue);
@@ -600,7 +675,7 @@
 
   let lastShown = null;
   function render(s) {
-    if (s.dead || s !== st) return;
+    if (s.dead || s !== st || s.fatalCode) return;
     if (!ensureOverlay()) return;
     const v = getVideo();
     if (!v) return;
@@ -615,8 +690,9 @@
         const near = s.cues[k] && s.cues[k].s < t + 40;
         if (!near) {
           s.lastSeekStart = Date.now();
-          requestStt(s, t);
-          if (!s.sttPolling) pollStt(s);
+          if (s.sttErr) { s.sttErr = false; s.fatal = ''; } // 오류 뒤 이동: 같은 엔진으로 다시 시도
+          // 시작 요청이 호스트에 닿은 뒤에 확인 시작 (먼저 확인하면 이전 오류 상태를 보고 바로 멈춤)
+          requestStt(s, t).then(() => { if (st === s && !s.sttPolling) pollStt(s); });
         }
       }
     }
@@ -678,7 +754,8 @@
       const by = [0, 0, 0, 0];
       for (const c of st.cues) by[c.state]++;
       sendResponse({ ok: true, active, enabled: settings.enabled, onWatch: true, info: {
-        ...st.info, state: st.fatal || st.hostErr || st.info.state, cues: st.cues.length, translated: by[2],
+        ...st.info, translator: st.fatalTranslator || st.translator, fatalCode: st.fatalCode || '',
+        state: st.fatal || st.hostErr || st.info.state, cues: st.cues.length, translated: by[2],
         stt: st.mode === 'stt' && !st.sttDone ? { msg: st.sttMsg, prog: st.sttProg } : null,
         debug: { wait: by[0], inflight: by[1], failed: by[3], running: st.running, sent: st.stats.sent,
           lastErr: st.stats.lastErr, srcLang: st.srcLang, sttDone: st.sttDone, t: Math.round(curTime()),
