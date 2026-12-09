@@ -534,8 +534,8 @@ function saveTranscript(job) {
   } catch (_) {}
 }
 
-// 예전 Transcribe 2 결과에는 탐색 경계 누락·무구두점 뭉침이 있을 수 있어 새 버전 키를 사용. 다른 엔진의 캐시는 그대로 사용.
-const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.${engine === 'transcribe2' ? 'turns3' : 'turns1'}.json`);
+// 예전 Transcribe 2 결과에는 반복 폭주·정렬 실패로 늘어진 줄이 있을 수 있어 새 버전 키를 사용. 다른 엔진의 캐시는 그대로 사용.
+const transcriptFile = (videoId, lang, engine) => path.join(TRANSCRIPT_DIR, `${videoId}.${engine}.${lang || 'auto'}.${engine === 'transcribe2' ? 'turns4' : 'turns1'}.json`);
 
 function loadCached(job, engine) {
   const file = transcriptFile(job.videoId, job.lang, engine);

@@ -845,19 +845,36 @@ def script_runs(words):
     return runs
 
 
+def split_point(segs, w0, w1):
+    """정렬 실패·반복 폭주 창을 나눌 시각: 창 안쪽 쉼(>=0.1초) 중 중앙에 가장 가까운 지점, 없으면 이등분"""
+    mid = (w0 + w1) / 2.0
+    cuts = [
+        (s1 + n0) / 2.0
+        for (_, s1), (n0, _) in zip(segs, segs[1:])
+        if n0 - s1 >= 0.1 and w0 + 3.0 <= (s1 + n0) / 2.0 <= w1 - 3.0
+    ]
+    return min(cuts, key=lambda c: abs(c - mid)) if cuts else mid
+
+
 def spread_words(text, segs, w0, w1):
-    """정렬에 실패한 창: 받아쓴 글을 문장 단위로 나눠 창 안 말소리 구간에 글자 수 비율로 나눠 놓음"""
+    """정렬에 실패한 창: 반복 폭주를 먼저 줄인 뒤 문장 단위로 나누되, 한 줄이 비정상적으로 길어져
+    화면 잔류나 뒷구간 누락(covered 오판)을 일으키지 않도록 발화 길이 상한(최대 6.5초)을 적용"""
+    cleaned = collapse_repeats(text.strip())
     inside = [s for s in segs if s[1] > w0 and s[0] < w1]
     s0 = max(w0, inside[0][0]) if inside else w0
     s1 = min(w1, inside[-1][1]) if inside else w1
-    sents = [x for x in re.split(r"(?<=[.!?。？！…])\s*", text.strip()) if x]
+    sents = [x for x in re.split(r"(?<=[.!?。？！…])\s*", cleaned) if x]
+    if not sents:
+        return []
     total = sum(len(x) for x in sents) or 1
-    cjk = is_cjk(text)
+    cjk = is_cjk(cleaned)
     words, t = [], s0
     for x in sents:
-        d = (s1 - s0) * len(x) / total
+        raw_d = (s1 - s0) * len(x) / total
+        cap = max(2.0, min(6.5, len(x) / (3.0 if cjk else 8.0)))
+        d = min(raw_d, cap)
         words.append(W(("" if cjk or not words else " ") + x, t, t + d))
-        t += d
+        t += raw_d
     return words
 
 
@@ -1042,7 +1059,7 @@ class Transcribe2Engine:
             log(f"빠진 말소리 {len(todo)}곳을 그 언어로 다시 받아씀 ({','.join(x[2] for x in todo)}): {len(got)}줄")
         return got
 
-    def recognize(self, audios, spans, langs, lang, sess, segs, seek):
+    def recognize(self, audios, spans, langs, lang, sess, segs, seek, depth=0):
         """오디오 조각들을 한 번에 받아쓰고 단어 정렬해 자막으로. spans: 조각마다 영상 시각 (시작, 끝)"""
         try:
             if self.emitted and fault("oom_after_first"):
@@ -1072,12 +1089,22 @@ class Transcribe2Engine:
                 raise T2Error(f"GPU 오류 ({str(e)[:150]})") from e
             raise
         cues = []
+        retry = []
         for k, ((w0, w1), text, al, wal, audio) in enumerate(zip(spans, texts, aligned, wordal, audios)):
             fixed = lang or (langs[k] if langs else None)  # 언어를 지정해 받아쓴 조각이면 그 언어로 표시
             if not text.strip():
                 continue
             chunks = al.get("chunks") or []
             has_alignment = chunks and all(c["timestamp"][1] - c["timestamp"][0] <= MAX_TOKEN_SEC for c in chunks)
+            if not has_alignment and depth < 2 and (w1 - w0) > 8.0:
+                mid = split_point(segs, w0, w1)
+                cut = int((mid - w0) * SR)
+                if 0 < cut < len(audio):
+                    log(f"[{w0:.1f}-{w1:.1f}] 정렬 실패 -> 분할 재인식 [{w0:.1f}-{mid:.1f}] + [{mid:.1f}-{w1:.1f}] ({al.get('alignment_error')})")
+                    lg = langs[k] if langs else None
+                    retry.append((audio[:cut], (w0, mid), lg))
+                    retry.append((audio[cut:], (mid, w1), lg))
+                    continue
             if not has_alignment:
                 log(f"[{w0:.1f}-{w1:.1f}] 단어 정렬 실패 -> 말소리 구간 시각으로 대신 ({al.get('alignment_error')})")
                 words = spread_words(text, segs, w0, w1)
@@ -1111,6 +1138,10 @@ class Transcribe2Engine:
                     if tail_text.strip("".join(PUNCT) + " "):
                         c["seek_tail"] = {**c, "s": round(max(seek, tail[0].start), 2), "o": tail_text}
                 cues.append(c)
+        if retry:
+            r_langs = [x[2] for x in retry] if langs is not None else None
+            cues.extend(self.recognize([x[0] for x in retry], [x[1] for x in retry], r_langs, lang, sess, segs, seek, depth=depth + 1))
+            cues.sort(key=lambda c: c["s"])
         return cues
 
     def cue_lang(self, text, sess, audio, latin):
